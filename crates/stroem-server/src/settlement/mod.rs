@@ -616,6 +616,7 @@ impl Settlement {
             }
         };
         for child in children {
+            crate::retry_wake::beat();
             tracing::info!(
                 child = %child.job_id, root = %root_job_id,
                 "descendant job settled at creation — running terminal handling"

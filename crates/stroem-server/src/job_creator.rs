@@ -738,6 +738,9 @@ pub(crate) fn create_job_for_task_inner<'a>(
             defaults,
         };
         for (step_name, flow_step) in &task.flow {
+            // One unit of progress of the retry loop (task step retry spec
+            // § 4.6): pin resolution can be slow.
+            crate::retry_wake::beat();
             let status = initial_status(flow_step);
             let step = match flow_step.git_ref.as_deref().map(classify_ref) {
                 // Spec 2026-10-15 § 5.1: resolved when the step becomes ready.

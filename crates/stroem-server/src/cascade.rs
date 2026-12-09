@@ -749,6 +749,8 @@ pub async fn apply(
     let mut mark_job_running = false;
     let changes = &plan.changes;
     while i < changes.len() {
+        // One unit of progress of the retry loop (task step retry spec § 4.6).
+        crate::retry_wake::beat();
         match &changes[i] {
             Change::Promote { .. } => {
                 let mut names = Vec::new();

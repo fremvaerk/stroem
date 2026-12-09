@@ -4,8 +4,9 @@
 //! failure path retries it, a timeout fails the step and cancels its live
 //! child, and a child result never overwrites a step that is no longer
 //! `running`. With the switch on, a child failure or a timeout retries the
-//! step with a new child, and every write checks the attempt. Until the
-//! retry loop exists, `wake_retries` stands in for one of its ticks.
+//! step with a new child, and every write checks the attempt. Only the
+//! retry loop (`retry_wake`) creates a retry child; `wake_retries` runs one
+//! of its ticks.
 
 use crate::common::pinned::{
     claim_once, execute_task, job_log_text, pinned_workspace_fixture, register_worker, worker_req,
@@ -84,6 +85,21 @@ actions:
     type: docker
     image: alpine:3
     cmd: "true"
+  gate-action:
+    type: approval
+    message: "ok?"
+  run-retry-plain:
+    type: task
+    task: retry-plain
+  run-fan-child:
+    type: task
+    task: fan-child
+  run-three-steps:
+    type: task
+    task: three-steps
+  run-three-gates:
+    type: task
+    task: three-gates
 
 tasks:
   child:
@@ -158,6 +174,102 @@ tasks:
       run:
         action: run-retrying-child
         timeout: 1m
+
+  fan-child:
+    flow:
+      fan:
+        action: run-child
+        for_each: [1, 2, 3]
+  three-steps:
+    flow:
+      s1:
+        action: work
+      s2:
+        action: work
+      s3:
+        action: work
+  three-gates:
+    flow:
+      g1:
+        action: gate-action
+      g2:
+        action: gate-action
+      g3:
+        action: gate-action
+
+  # T18: a task step with a long retry delay and two worker siblings.
+  retry-with-siblings:
+    flow:
+      run:
+        action: run-child
+        retry:
+          max_attempts: 3
+          delay: 1h
+      side1:
+        action: work
+      side2:
+        action: work
+
+  # T18a: two task steps; only `b` retries.
+  two-task-steps:
+    flow:
+      a:
+        action: run-child
+      b:
+        action: run-child
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # T18: a failed retry dispatch promotes an approval successor.
+  retry-then-gate:
+    flow:
+      run:
+        action: run-child
+        continue_on_failure: true
+        retry:
+          max_attempts: 3
+          delay: 1s
+      gate:
+        action: gate-action
+        depends_on: [{ step: run, accept: [completed, failed] }]
+
+  # T18: a retrying task step one level down.
+  nest-retry-plain:
+    flow:
+      outer:
+        action: run-retry-plain
+
+  # T18b: retry children whose creation or initialisation has many rows.
+  retry-fan:
+    flow:
+      run:
+        action: run-fan-child
+        retry:
+          max_attempts: 3
+          delay: 1s
+  retry-three-steps:
+    flow:
+      run:
+        action: run-three-steps
+        retry:
+          max_attempts: 3
+          delay: 1s
+  retry-three-gates:
+    flow:
+      run:
+        action: run-three-gates
+        retry:
+          max_attempts: 3
+          delay: 1s
+  three-task-steps:
+    flow:
+      a:
+        action: run-child
+      b:
+        action: run-child
+      c:
+        action: run-child
 
   # A sequential for_each with a per-step timeout shorter than the loop.
   seq-loop-timeout:
@@ -1292,9 +1404,8 @@ async fn ready_for_each_placeholder_gets_no_child() -> Result<()> {
 
 // ── Task step retry (spec 2026-12-09): child results and the timeout ──────
 
-/// Stand-in for one tick of the retry loop: every waiting retry row of
-/// `job_id` is made due, and the job is advanced inside the retry loop's
-/// scope.
+/// One tick of the retry loop after every waiting retry row of `job_id` is
+/// made due.
 async fn wake_retries(app: &App, job_id: Uuid) -> Result<()> {
     wake_retries_on(&app.pool, &app.state, job_id).await
 }
@@ -1308,8 +1419,9 @@ async fn wake_retries_on(pool: &PgPool, state: &AppState, job_id: Uuid) -> Resul
     .bind(job_id)
     .execute(pool)
     .await?;
-    let hb = std::sync::Arc::new(stroem_server::state::Heartbeat::default());
-    stroem_server::retry_wake::scope(hb, state.settlement().advance(job_id)).await
+    let mut cursor = None;
+    stroem_server::retry_wake::tick(state, &mut cursor).await?;
+    Ok(())
 }
 
 /// Fail the child's `step` and settle the child (its result propagates).
@@ -2252,5 +2364,386 @@ async fn empty_templated_task_ref_stays_unpinned_on_the_retry() -> Result<()> {
     assert_eq!(kids[1].git_ref, None, "unpinned");
     assert_eq!(kids[1].revision, kids[0].revision);
     assert!(call.task_ref.is_none() && call.task_revision.is_none());
+    Ok(())
+}
+
+// ── Task step retry (spec 2026-12-09 § 4.6): the retry loop ──────────────
+
+/// Make every waiting retry row of `job_id` due.
+async fn make_due(pool: &PgPool, job_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE job_step SET retry_at = NOW() - INTERVAL '1 hour' \
+         WHERE job_id = $1 AND status = 'ready' AND retry_attempt > 0",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A worker step of `job_id` completes, and the job is advanced (an event
+/// outside the retry loop).
+async fn complete_step(app: &App, job_id: Uuid, name: &str) -> Result<()> {
+    JobStepRepo::mark_completed(&app.pool, job_id, name, Some(json!({}))).await?;
+    app.state.settlement().step_settled(job_id, name).await
+}
+
+/// One tick of the retry loop from a fresh cursor.
+async fn tick_once(state: &AppState) -> Result<usize> {
+    let mut cursor = None;
+    stroem_server::retry_wake::tick(state, &mut cursor).await
+}
+
+/// Run `f` inside the retry-wake scope; the number of beats it gave.
+async fn beats_of<F: std::future::Future<Output = Result<()>>>(f: F) -> Result<u64> {
+    let hb = Arc::new(stroem_server::state::Heartbeat::default());
+    stroem_server::retry_wake::scope(Arc::clone(&hb), f).await?;
+    Ok(hb.beats())
+}
+
+/// Replace the input template of `job_id`'s `step` (task rows only) with
+/// one that fails to render.
+async fn break_template(pool: &PgPool, job_id: Uuid) -> Result<()> {
+    sqlx::query(
+        "UPDATE job_step SET input_template = '{\"x\": \"{{ input.nope.deep }}\"}'::jsonb \
+         WHERE job_id = $1 AND action_type = 'task'",
+    )
+    .bind(job_id)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// T18 + T18a: a sibling that settles before `retry_at` does not dispatch
+/// the waiting row, and neither does one that settles after it (only the
+/// retry loop creates retry children); the loop's tick does, once due.
+#[tokio::test]
+async fn only_the_retry_loop_dispatches_a_retry_and_only_once_due() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-with-siblings").await?;
+    let first = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, first, "work").await?;
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!((run.status.as_str(), run.retry_attempt), ("ready", 1));
+
+    assert_eq!(tick_once(&app.state).await?, 0, "not due yet");
+    complete_step(&app, parent, "side1").await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+
+    make_due(&app.pool, parent).await?;
+    complete_step(&app, parent, "side2").await?;
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        1,
+        "a sibling's event never creates a retry child"
+    );
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "ready");
+
+    assert_eq!(tick_once(&app.state).await?, 1);
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    assert_eq!(kids[1].parent_step_attempt, Some(1));
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "running");
+    Ok(())
+}
+
+/// T18: one tick advances a job once, however many of its rows are due.
+#[tokio::test]
+async fn one_tick_advances_a_job_once_for_all_its_due_rows() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "task-loop-retry").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    for kid in &kids {
+        fail_child(&app, kid.job_id, "work").await?;
+    }
+    make_due(&app.pool, parent).await?;
+    assert_eq!(tick_once(&app.state).await?, 1, "one job");
+    assert_eq!(children(&app.pool, parent).await?.len(), 4, "two retries");
+    Ok(())
+}
+
+/// T18: a wake that cannot dispatch leaves its row due, and the cursor moves
+/// past it: the next job is woken in the same tick, and with a bound of one
+/// job the next tick goes on after it, then wraps.
+#[tokio::test]
+async fn a_wake_that_cannot_dispatch_does_not_hold_the_cursor() -> Result<()> {
+    let app = app_with(true).await?;
+    let mut jobs = Vec::new();
+    for _ in 0..2 {
+        let parent = execute(&app, "retry-plain").await?;
+        let first = children(&app.pool, parent).await?[0].job_id;
+        fail_child(&app, first, "work").await?;
+        make_due(&app.pool, parent).await?;
+        jobs.push(parent);
+    }
+    jobs.sort();
+    let (broken, good) = (jobs[0], jobs[1]);
+    // The first job in cursor order cannot be advanced: its workspace is gone.
+    sqlx::query("UPDATE job SET workspace = 'gone' WHERE job_id = $1")
+        .bind(broken)
+        .execute(&app.pool)
+        .await?;
+
+    let mut cursor = None;
+    let n = stroem_server::retry_wake::tick_bounded(&app.state, &mut cursor, 1).await?;
+    assert_eq!((n, cursor), (1, Some(broken)));
+    assert_eq!(children(&app.pool, broken).await?.len(), 1);
+    assert_eq!(step(&app.pool, broken, "run").await?.status, "ready");
+
+    let n = stroem_server::retry_wake::tick_bounded(&app.state, &mut cursor, 1).await?;
+    assert_eq!((n, cursor), (1, Some(good)));
+    assert_eq!(children(&app.pool, good).await?.len(), 2, "the next job");
+
+    let n = stroem_server::retry_wake::tick_bounded(&app.state, &mut cursor, 1).await?;
+    assert_eq!((n, cursor), (0, None), "end of the list: the cursor wraps");
+    let n = stroem_server::retry_wake::tick_bounded(&app.state, &mut cursor, 1).await?;
+    assert_eq!((n, cursor), (1, Some(broken)), "the broken job again");
+    Ok(())
+}
+
+/// T18a: recovery's phases (here a whole sweep, with Phase 2.1 cancelling a
+/// stale child whose propagation advances the parent) leave a due retry row
+/// `ready`; the tick dispatches it.
+#[tokio::test]
+async fn recovery_never_dispatches_a_retry() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    let stale = children(&app.pool, parent).await?[0].job_id;
+    // A timeout retried the step while its child 0 still runs.
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    stroem_server::recovery::sweep_once(&app.state).await?;
+    assert_eq!(job(&app.pool, stale).await?.status, "cancelled");
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "ready");
+
+    assert_eq!(tick_once(&app.state).await?, 1);
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    assert_eq!(kids[1].parent_step_attempt, Some(1));
+    Ok(())
+}
+
+/// T18a: inside the scope, a due row of another job reached by propagation
+/// is dispatched too (the scope is the task, not the job).
+#[tokio::test]
+async fn a_due_row_reached_by_propagation_inside_the_scope_is_dispatched() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "two-task-steps").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    let a_child = kids
+        .iter()
+        .find(|k| k.parent_step_name.as_deref() == Some("a"))
+        .expect("child of a")
+        .job_id;
+    schedule_retry(&app.pool, parent, "b", 1, -1).await?;
+
+    JobStepRepo::mark_completed(&app.pool, a_child, "work", Some(json!({}))).await?;
+    advance_in_retry_scope(&app, a_child).await?;
+    assert_eq!(step(&app.pool, parent, "a").await?.status, "completed");
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        3,
+        "b's retry dispatched"
+    );
+    Ok(())
+}
+
+/// T18: a retry child that settles at creation (every step skipped) settles
+/// the step through the tick.
+#[tokio::test]
+async fn a_retry_child_that_settles_at_creation_settles_the_step() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    let first = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, first, "work").await?;
+    let from = "\n  child:\n    flow:\n      work:\n        action: work\n";
+    let to =
+        "\n  child:\n    flow:\n      work:\n        action: work\n        when: \"{{ false }}\"\n";
+    assert_eq!(WORKSPACE.matches(from).count(), 1);
+    app.state
+        .workspaces
+        .replace_config_for_test(
+            "default",
+            serde_yaml::from_str(&WORKSPACE.replacen(from, to, 1))?,
+        )
+        .await;
+    make_due(&app.pool, parent).await?;
+
+    assert_eq!(tick_once(&app.state).await?, 1);
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    assert_eq!(kids[1].status, "completed");
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "completed");
+    assert_eq!(job(&app.pool, parent).await?.status, "completed");
+    Ok(())
+}
+
+/// T18: a render failure during the wake fails the step (no retry) and
+/// promotes and suspends its approval successor.
+#[tokio::test]
+async fn a_render_failure_at_the_wake_promotes_an_approval_successor() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-then-gate").await?;
+    let first = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, first, "work").await?;
+    break_template(&app.pool, parent).await?;
+    make_due(&app.pool, parent).await?;
+
+    assert_eq!(tick_once(&app.state).await?, 1);
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!((run.status.as_str(), run.retry_attempt), ("failed", 1));
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    let gate = step(&app.pool, parent, "gate").await?;
+    assert_eq!(gate.status, "suspended", "{:?}", gate.skip_reason);
+    Ok(())
+}
+
+/// T18: the render failure as the last step of a nested job settles that
+/// job and propagates to its parent.
+#[tokio::test]
+async fn a_render_failure_at_the_wake_settles_a_nested_job_and_propagates() -> Result<()> {
+    let app = app_with(true).await?;
+    let top = execute(&app, "nest-retry-plain").await?;
+    let mid = children(&app.pool, top).await?[0].job_id;
+    let leaf = children(&app.pool, mid).await?[0].job_id;
+    fail_child(&app, leaf, "work").await?;
+    assert_eq!(step(&app.pool, mid, "run").await?.status, "ready");
+    break_template(&app.pool, mid).await?;
+    make_due(&app.pool, mid).await?;
+
+    assert_eq!(tick_once(&app.state).await?, 1);
+    assert_eq!(job(&app.pool, mid).await?.status, "failed");
+    assert_eq!(step(&app.pool, top, "outer").await?.status, "failed");
+    assert_eq!(job(&app.pool, top).await?.status, "failed");
+    Ok(())
+}
+
+/// T21: a tick after the parent's cancel creates no child.
+#[tokio::test]
+async fn a_tick_after_the_parents_cancel_creates_no_child() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    let first = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, first, "work").await?;
+    app.state.settlement().cancel(parent).await?;
+    make_due(&app.pool, parent).await?;
+    assert_eq!(tick_once(&app.state).await?, 0);
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "cancelled");
+    Ok(())
+}
+
+/// T18b: a retry child whose initialisation creates grandchildren beats
+/// once per child created.
+#[tokio::test]
+async fn beats_per_grandchild_created_in_a_retry_childs_initialisation() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-fan").await?;
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    let beats = beats_of(app.state.settlement().advance(parent)).await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    assert_eq!(children(&app.pool, kids[1].job_id).await?.len(), 3);
+    assert!(
+        beats >= 4,
+        "one retry child and three grandchildren: {beats}"
+    );
+    Ok(())
+}
+
+/// T18b: a batch whose rows all fail to render beats once per row.
+#[tokio::test]
+async fn beats_per_row_of_a_batch_that_fails_to_render() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "task-loop-retry").await?;
+    for kid in children(&app.pool, parent).await? {
+        fail_child(&app, kid.job_id, "work").await?;
+    }
+    break_template(&app.pool, parent).await?;
+    make_due(&app.pool, parent).await?;
+    let beats = beats_of(app.state.settlement().advance(parent)).await?;
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        2,
+        "no retry child"
+    );
+    assert!(beats >= 2, "{beats}");
+    Ok(())
+}
+
+/// T18b: the job creator beats once per flow step it prepares.
+#[tokio::test]
+async fn beats_per_flow_step_prepared_by_the_creator() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-three-steps").await?;
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    let beats = beats_of(app.state.settlement().advance(parent)).await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 2);
+    assert!(beats >= 3, "{beats}");
+    Ok(())
+}
+
+/// T18b: a retry child whose initialisation suspends approvals beats once
+/// per approval.
+#[tokio::test]
+async fn beats_per_approval_suspended_in_a_retry_childs_initialisation() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-three-gates").await?;
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    let beats = beats_of(app.state.settlement().advance(parent)).await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    for g in ["g1", "g2", "g3"] {
+        assert_eq!(
+            step(&app.pool, kids[1].job_id, g).await?.status,
+            "suspended"
+        );
+    }
+    // Three flow steps prepared plus three approvals suspended.
+    assert!(beats >= 6, "{beats}");
+    Ok(())
+}
+
+/// T18b: an advance that reconciles several descendants beats once per
+/// descendant.
+#[tokio::test]
+async fn beats_per_descendant_reconciled() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "three-task-steps").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 3);
+    // Each child finished, but nobody ran its terminal handling yet.
+    for kid in &kids {
+        JobStepRepo::mark_completed(&app.pool, kid.job_id, "work", Some(json!({}))).await?;
+        sqlx::query("UPDATE job SET status = 'completed', completed_at = NOW() WHERE job_id = $1")
+            .bind(kid.job_id)
+            .execute(&app.pool)
+            .await?;
+    }
+    let settlement = app.state.settlement();
+    let beats = beats_of(async {
+        settlement.reconcile(parent).await;
+        Ok(())
+    })
+    .await?;
+    for name in ["a", "b", "c"] {
+        assert_eq!(step(&app.pool, parent, name).await?.status, "completed");
+    }
+    assert!(beats >= 3, "{beats}");
+    Ok(())
+}
+
+/// T18b: outside the scope nothing beats.
+#[tokio::test]
+async fn nothing_beats_outside_the_scope() -> Result<()> {
+    let app = app_with(true).await?;
+    let hb = Arc::new(stroem_server::state::Heartbeat::default());
+    let parent = execute(&app, "retry-three-steps").await?;
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    app.state.settlement().advance(parent).await?;
+    assert_eq!(hb.beats(), 0);
+    assert!(app.state.background_tasks.retry_wake_beat.age().is_none());
     Ok(())
 }

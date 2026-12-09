@@ -524,6 +524,9 @@ async fn handle_task_steps_pass(
         {
             continue;
         }
+        // One unit of progress of the retry loop (spec § 4.6): a child
+        // created or a failure recorded.
+        crate::retry_wake::beat();
         // The attempt this dispatcher works for: every write below is
         // conditioned on it.
         let observed_attempt = step.retry_attempt;
@@ -1109,6 +1112,7 @@ pub async fn handle_approval_steps(
         if step.status != StepStatus::Ready.as_ref() || step.action_type != "approval" {
             continue;
         }
+        crate::retry_wake::beat();
 
         // Get the message template from action_spec
         let raw_message = step

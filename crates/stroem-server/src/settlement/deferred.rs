@@ -290,6 +290,7 @@ async fn resolve_pass(
     let steps = JobStepRepo::get_steps_for_job(pool, job_id).await?;
     let mut failed_any = false;
     for step in &deferred {
+        crate::retry_wake::beat();
         let Some(lease) = LeaseGuard::take(pool, job_id, &step.step_name, timing).await? else {
             continue;
         };

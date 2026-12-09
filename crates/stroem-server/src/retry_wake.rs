@@ -11,7 +11,10 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use crate::state::Heartbeat;
+use anyhow::Result;
+use uuid::Uuid;
+
+use crate::state::{AppState, Heartbeat};
 
 tokio::task_local! {
     static RETRY_WAKE: Arc<Heartbeat>;
@@ -31,6 +34,45 @@ pub fn in_scope() -> bool {
 /// One unit of progress inside the scope; a no-op outside it.
 pub fn beat() {
     let _ = RETRY_WAKE.try_with(|hb| hb.beat());
+}
+
+/// One tick of the retry loop with the default bound
+/// ([`crate::recovery::StalledSweepBounds`] count: 50 jobs).
+pub async fn tick(state: &AppState, cursor: &mut Option<Uuid>) -> Result<usize> {
+    tick_bounded(
+        state,
+        cursor,
+        crate::recovery::StalledSweepBounds::default().max_jobs,
+    )
+    .await
+}
+
+/// One tick of the retry loop, at most `max_jobs` jobs: list the jobs with a
+/// due retry row after `cursor` and `advance` each inside the retry-wake
+/// scope. Returns the number of jobs it advanced.
+///
+/// The cursor moves past every job whatever its result, so a job whose wake
+/// cannot dispatch (its row stays due) never holds the head of the list; a
+/// listing shorter than the bound wraps it. There is no time limit inside
+/// one job: a slow batch beats at every unit of progress instead.
+pub async fn tick_bounded(
+    state: &AppState,
+    cursor: &mut Option<Uuid>,
+    max_jobs: i64,
+) -> Result<usize> {
+    let beat = Arc::clone(&state.background_tasks.retry_wake_beat);
+    let jobs = stroem_db::JobRepo::list_due_retry_jobs(&state.pool, *cursor, max_jobs).await?;
+    for &job_id in &jobs {
+        beat.beat();
+        if let Err(e) = scope(Arc::clone(&beat), state.settlement().advance(job_id)).await {
+            tracing::warn!(%job_id, "task step retry wake failed: {:#}", e);
+        }
+        *cursor = Some(job_id);
+    }
+    if i64::try_from(jobs.len()).unwrap_or(i64::MAX) < max_jobs {
+        *cursor = None;
+    }
+    Ok(jobs.len())
 }
 
 #[cfg(test)]
