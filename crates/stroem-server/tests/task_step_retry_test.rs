@@ -537,6 +537,10 @@ async fn later_sweep_cancels_child_of_a_failed_task_step() -> Result<()> {
         ("failed", Some("Step timed out"))
     );
     assert_eq!(job(&app.pool, parent).await?.status, "failed");
+    // The cleanup's diagnostic is tracing only: a job-log line could reopen
+    // a child log that was archived after the listing.
+    let log = job_log_text(&app.pool, &app.state, child).await;
+    assert!(!log.contains("cancelling this job"), "{log}");
     Ok(())
 }
 
