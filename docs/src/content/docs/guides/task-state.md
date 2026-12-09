@@ -51,10 +51,10 @@ DAYS=$(openssl x509 -in /etc/letsencrypt/live/example.com/fullchain.pem \
   -noout -enddate | cut -d= -f2)
 
 echo "STATE: {\"expiry_date\": \"$DAYS\", \"checked_at\": \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\"}"
-echo "STATE: {\"domain\": \"example.com\"}"  # Multiple lines are deep-merged
+echo "STATE: {\"domain\": \"example.com\"}"  # Multiple lines are merged
 ```
 
-Multiple `STATE:` lines in the same step are automatically merged (last write wins for duplicate keys):
+Every `STATE:` line the step prints to stdout counts, early or late in the step; a `STATE:` line on stderr is ignored. Multiple `STATE:` lines in the same step are automatically merged by top-level key, in the order they were printed (last write wins for duplicate keys; a nested object is replaced, not merged):
 
 ```bash
 echo "STATE: {\"cursor\": \"page-1\", \"total_pages\": 50}"
@@ -62,7 +62,7 @@ echo "STATE: {\"cursor\": \"page-2\"}"  # Overwrites cursor, keeps total_pages
 # Result: {"cursor": "page-2", "total_pages": 50}
 ```
 
-Both approaches work together — files and structured state are stored in the same snapshot. File state becomes `state.json` in the tarball.
+Both approaches work together — files and structured state are stored in the same snapshot. The merged `STATE:` object becomes `state.json` in the tarball.
 
 ### Reading state
 
