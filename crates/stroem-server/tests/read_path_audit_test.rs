@@ -43,7 +43,8 @@ tasks:
 /// Every key of one `child_jobs[]` entry: identifiers, a status and a
 /// timestamp. Redaction skips `child_jobs` whole (`STEP_IDENTIFIER_KEYS`), so a
 /// content field added here would leak unredacted.
-const CHILD_SUMMARY_KEYS: [&str; 7] = [
+const CHILD_SUMMARY_KEYS: [&str; 8] = [
+    "attempt",
     "created_at",
     "id",
     "ref",
@@ -178,6 +179,10 @@ async fn child_job_summary_in_job_detail_is_identifiers_only_and_the_child_stays
         assert_eq!(summary["ref"], call["task_ref"], "{call}");
         assert_eq!(summary["revision"], call["task_revision"], "{call}");
         assert_eq!(summary["ref"], json!("release/2.3"), "{summary}");
+        // The step attempt that created the child (task step retry): an
+        // integer the parent step already shows as `retry_attempt`.
+        assert_eq!(summary["attempt"], call["retry_attempt"], "{summary}");
+        assert_eq!(summary["attempt"], json!(0), "{summary}");
 
         // The child is a pinned job in a folder the viewer may not read.
         let child: Uuid = summary["id"].as_str().expect("child id").parse()?;
