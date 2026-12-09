@@ -2445,7 +2445,7 @@ async fn test_transaction_commit_persists_job_and_steps() -> Result<()> {
         input_template: None,
     }];
 
-    JobStepRepo::create_steps_tx(&mut *tx, &steps).await?;
+    JobStepRepo::create_steps_tx(&mut tx, &steps).await?;
 
     tx.commit().await?;
 

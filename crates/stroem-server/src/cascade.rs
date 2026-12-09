@@ -792,7 +792,7 @@ pub async fn apply(
                 // if the transition is in the same committed transaction (fix 1).
                 let n = JobStepRepo::start_placeholder_tx(&mut **tx, job_id, placeholder).await?;
                 expect_rows(n, 1, placeholder)?;
-                JobStepRepo::create_steps_tx(&mut **tx, instances).await?;
+                JobStepRepo::create_steps_tx(tx, instances).await?;
                 mark_job_running = true; // zero rows allowed (R7); issued after the loop
                 a.expanded += 1;
                 i += 1;

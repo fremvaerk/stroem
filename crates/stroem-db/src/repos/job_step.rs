@@ -245,6 +245,15 @@ pub struct StaleStepInfo {
     /// recovery phase selected (`ClaimIdentity`, spec § 7.2). `None` for
     /// rows that are not running (suspended, ready).
     pub started_at: Option<DateTime<Utc>>,
+    /// The row's attempt when it was selected. Recovery's step-timeout phase
+    /// passes it for a `type: task` row (`TaskFailure`, spec 2026-12-09
+    /// § 4.4). Only `get_timed_out_steps` selects it; 0 elsewhere.
+    #[sqlx(default)]
+    pub retry_attempt: i32,
+    /// The row's action type. Only `get_timed_out_steps` selects it; empty
+    /// elsewhere.
+    #[sqlx(default)]
+    pub action_type: String,
 }
 
 impl StaleStepInfo {
@@ -897,6 +906,26 @@ impl JobStepRepo {
         Ok(r.rows_affected() == 1)
     }
 
+    /// A task-level retry job's delay (`create_retry_job`): every `ready` row
+    /// of `job_id` waits `delay_secs` from now, on the database clock. A row
+    /// that already has a later deadline keeps it (`GREATEST`, spec
+    /// 2026-12-09 § 4.9): a root task step whose first child failed fast
+    /// keeps its own step delay. Returns the rows written.
+    pub async fn delay_ready_steps(pool: &PgPool, job_id: Uuid, delay_secs: u64) -> Result<u64> {
+        let r = sqlx::query(
+            "UPDATE job_step \
+             SET retry_at = GREATEST(retry_at, \
+                                     clock_timestamp() + make_interval(secs => $2::double precision)) \
+             WHERE job_id = $1 AND status = 'ready'",
+        )
+        .bind(job_id)
+        .bind(delay_secs as f64)
+        .execute(pool)
+        .await
+        .context("Failed to set retry_at on retry job steps")?;
+        Ok(r.rows_affected())
+    }
+
     /// Cancel running server-managed steps (for_each placeholders, type:task steps).
     /// These have no worker to kill — just transition from running to cancelled.
     pub async fn cancel_server_managed_steps(pool: &PgPool, job_id: Uuid) -> Result<u64> {
@@ -1498,8 +1527,11 @@ impl JobStepRepo {
     /// [`Self::release_claim`], which serialises with `JobRepo::cancel`), nothing
     /// unless the job is `pending`/`running`, then the step only while it is
     /// still this lease holder's deferred `ready` row. `ready_at` restarts: the
-    /// step becomes claimable now. `status`, `input`, `timeout_secs`, `when`
-    /// and the loop columns are not touched.
+    /// step becomes claimable now. `status`, `input`, `input_template`,
+    /// `timeout_secs`, `when` and the loop columns are not touched. A row
+    /// that resolves to a `type: task` action gets the retry columns only if
+    /// it has an `input_template`: the switch at the row's creation decides,
+    /// not the switch at its resolve (spec 2026-12-09 § 4.10).
     pub async fn resolve_deferred_tx(
         pool: &PgPool,
         job_id: Uuid,
@@ -1518,7 +1550,10 @@ impl JobStepRepo {
             "UPDATE job_step SET \
                  action_name = $4, action_type = $5, action_image = $6, action_spec = $7, \
                  required_ability = $8, required_tags = $9, runner = $10, \
-                 max_retries = $11, retry_backoff_secs = $12, retry_strategy = $13, retry_jitter = $14, \
+                 max_retries = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $11 END, \
+                 retry_backoff_secs = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $12 END, \
+                 retry_strategy = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $13 END, \
+                 retry_jitter = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $14 ELSE false END, \
                  action_workspace = $15, action_revision = $16, action_ref = $17, \
                  task_workspace = $18, task_ref = $19, task_revision = $20, \
                  ready_at = NOW(), resolve_lease_owner = NULL, resolve_lease_until = NULL \
@@ -1956,7 +1991,8 @@ impl JobStepRepo {
     /// applies to each instance, and the placeholder runs for the whole loop.
     pub async fn get_timed_out_steps(pool: &PgPool) -> Result<Vec<StaleStepInfo>> {
         let rows = sqlx::query_as::<_, StaleStepInfo>(
-            "SELECT job_id, step_name, worker_id, started_at FROM job_step \
+            "SELECT job_id, step_name, worker_id, started_at, retry_attempt, action_type \
+             FROM job_step \
              WHERE status = 'running' AND timeout_secs IS NOT NULL \
                AND for_each_expr IS NULL \
                AND started_at + make_interval(secs => timeout_secs::double precision) < NOW()",

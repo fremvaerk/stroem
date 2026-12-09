@@ -953,3 +953,183 @@ async fn legacy_rows_are_listed_but_not_rows_of_this_release() -> Result<()> {
     assert_eq!(names, vec!["legacy", "loop", "sloop"]);
     Ok(())
 }
+
+// ─── T12: the compensation keeps a cancelled child cancelled ─────────
+
+#[tokio::test]
+async fn t12_compensation_does_not_fail_a_cancelled_child() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let child = make_job(&pool).await?;
+    set_job_status(&pool, child, "cancelled").await?;
+
+    let mut tx = pool.begin().await?;
+    let applied = JobRepo::mark_failed_tx(&mut *tx, child).await?;
+    tx.commit().await?;
+    assert!(!applied);
+    assert_eq!(
+        JobRepo::get(&pool, child).await?.unwrap().status,
+        "cancelled"
+    );
+
+    let live = make_job(&pool).await?;
+    let mut tx = pool.begin().await?;
+    assert!(JobRepo::mark_failed_tx(&mut *tx, live).await?);
+    tx.commit().await?;
+    assert_eq!(JobRepo::get(&pool, live).await?.unwrap().status, "failed");
+    Ok(())
+}
+
+// ─── T10: a task-level retry job's delay keeps a later step deadline ──
+
+#[tokio::test]
+async fn t10_retry_job_delay_keeps_a_later_step_deadline() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "later", true, Some(2)),
+            task_step(job, "plain", false, None),
+            task_step(job, "running", false, None),
+        ],
+    )
+    .await?;
+    // `later` already failed its first child and waits 600 s.
+    set_ready(&pool, job, "later", 1, Some(600)).await?;
+    set_running(&pool, job, "running", 0).await?;
+    let before = step_row(&pool, job, "later").await?.retry_at.unwrap();
+
+    let n = JobStepRepo::delay_ready_steps(&pool, job, 30).await?;
+    assert_eq!(n, 2, "only the ready rows");
+
+    assert_eq!(
+        step_row(&pool, job, "later").await?.retry_at.unwrap(),
+        before
+    );
+    let plain = step_row(&pool, job, "plain")
+        .await?
+        .retry_at
+        .expect("delayed");
+    assert!(plain < before);
+    assert!(step_row(&pool, job, "running").await?.retry_at.is_none());
+    Ok(())
+}
+
+// ─── T11: the deferred resolve and the template ───────────────────────
+
+fn deferred_task_step(job_id: Uuid, name: &str, eligible: bool) -> NewJobStep {
+    NewJobStep {
+        job_id,
+        step_name: name.to_string(),
+        action_name: "child".to_string(),
+        action_type: "deferred".to_string(),
+        status: "ready".to_string(),
+        required_ability: "deferred".to_string(),
+        runner: "none".to_string(),
+        input: Some(json!({"x": "{{ input.x }}"})),
+        input_template: eligible.then(|| json!({"x": "{{ input.x }}"})),
+        ref_template: Some("{{ input.branch }}".to_string()),
+        ..Default::default()
+    }
+}
+
+async fn resolve_to_task(pool: &PgPool, job: Uuid, step: &str) -> Result<()> {
+    let token = Uuid::new_v4();
+    assert!(JobStepRepo::take_resolve_lease(pool, job, step, token, 60.0).await?);
+    let resolved = NewJobStep {
+        job_id: job,
+        step_name: step.to_string(),
+        action_name: "child".to_string(),
+        action_type: "task".to_string(),
+        runner: "none".to_string(),
+        max_retries: Some(2),
+        retry_backoff_secs: Some(5),
+        retry_strategy: Some("fixed".to_string()),
+        retry_jitter: true,
+        ..Default::default()
+    };
+    let w = JobStepRepo::resolve_deferred_tx(pool, job, step, token, &resolved).await?;
+    assert_eq!(w, stroem_db::DeferredWrite::Applied);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t11_resolve_writes_a_task_budget_only_with_a_template() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            deferred_task_step(job, "on", true),
+            deferred_task_step(job, "off", false),
+        ],
+    )
+    .await?;
+    resolve_to_task(&pool, job, "on").await?;
+    resolve_to_task(&pool, job, "off").await?;
+
+    let on = step_row(&pool, job, "on").await?;
+    assert_eq!(on.action_type, "task");
+    assert_eq!(on.max_retries, Some(2));
+    assert_eq!(
+        on.input_template,
+        Some(json!({"x": "{{ input.x }}"})),
+        "kept"
+    );
+
+    let off = step_row(&pool, job, "off").await?;
+    assert_eq!(off.action_type, "task");
+    assert_eq!(off.max_retries, None);
+    assert_eq!(off.retry_backoff_secs, None);
+    assert_eq!(off.retry_strategy, None);
+    assert!(!off.retry_jitter);
+    assert_eq!(off.input_template, None);
+    Ok(())
+}
+
+/// A resolve to a worker action keeps its budget whatever the template.
+#[tokio::test]
+async fn t11_resolve_to_a_worker_action_keeps_its_budget() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[deferred_task_step(job, "w", false)]).await?;
+    let token = Uuid::new_v4();
+    assert!(JobStepRepo::take_resolve_lease(&pool, job, "w", token, 60.0).await?);
+    let resolved = NewJobStep {
+        job_id: job,
+        step_name: "w".to_string(),
+        action_name: "hello".to_string(),
+        action_type: "script".to_string(),
+        required_ability: "script".to_string(),
+        runner: "local".to_string(),
+        max_retries: Some(3),
+        ..Default::default()
+    };
+    JobStepRepo::resolve_deferred_tx(&pool, job, "w", token, &resolved).await?;
+    assert_eq!(step_row(&pool, job, "w").await?.max_retries, Some(3));
+    Ok(())
+}
+
+// ─── recovery Phase 2 sees the attempt of a timed-out task row ────────
+
+#[tokio::test]
+async fn timed_out_task_row_reports_its_attempt_and_type() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    let mut step = task_step(job, "run", true, Some(2));
+    step.timeout_secs = Some(1);
+    JobStepRepo::create_steps(&pool, &[step]).await?;
+    sqlx::query(
+        "UPDATE job_step SET status = 'running', retry_attempt = 1, \
+                started_at = NOW() - INTERVAL '1 minute' WHERE job_id = $1",
+    )
+    .bind(job)
+    .execute(&pool)
+    .await?;
+
+    let stale = JobStepRepo::get_timed_out_steps(&pool).await?;
+    let row = stale.iter().find(|s| s.job_id == job).expect("timed out");
+    assert_eq!(row.retry_attempt, 1);
+    assert_eq!(row.action_type, "task");
+    Ok(())
+}

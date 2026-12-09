@@ -810,21 +810,24 @@ impl JobRepo {
 
     /// Mark job as failed
     pub async fn mark_failed(pool: &PgPool, job_id: Uuid) -> Result<()> {
-        Self::mark_failed_tx(pool, job_id).await
+        Self::mark_failed_tx(pool, job_id).await.map(|_| ())
     }
 
-    /// Executor-generic variant of [`mark_failed`]. Use inside a transaction
+    /// Executor-generic variant of [`mark_failed`], only while the job is
+    /// `pending`/`running`; returns whether it wrote. The compensation after a
+    /// child's initialisation error uses it, so a child that a user cancelled
+    /// meanwhile stays `cancelled` (spec 2026-12-09 § 4.2). Use inside a transaction
     /// together with [`crate::JobStepRepo::fail_non_terminal_steps_tx`] so a
     /// job and its steps reach `failed` atomically.
-    pub async fn mark_failed_tx<'e, E>(executor: E, job_id: Uuid) -> Result<()>
+    pub async fn mark_failed_tx<'e, E>(executor: E, job_id: Uuid) -> Result<bool>
     where
         E: sqlx::Executor<'e, Database = sqlx::Postgres>,
     {
-        sqlx::query(
+        let r = sqlx::query(
             r#"
             UPDATE job
             SET status = 'failed', completed_at = NOW()
-            WHERE job_id = $1
+            WHERE job_id = $1 AND status IN ('pending', 'running')
             "#,
         )
         .bind(job_id)
@@ -832,7 +835,7 @@ impl JobRepo {
         .await
         .context("Failed to mark job as failed")?;
 
-        Ok(())
+        Ok(r.rows_affected() == 1)
     }
 
     /// Mark job as cancelled (stamps `completed_at`, unlike `update_status`).

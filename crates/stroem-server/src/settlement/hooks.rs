@@ -805,7 +805,7 @@ async fn fire_single_hook(
         None,
     );
 
-    JobStepRepo::create_steps_tx(&mut *tx, &[step])
+    JobStepRepo::create_steps_tx(&mut tx, &[step])
         .await
         .context("Failed to create hook job step")?;
 

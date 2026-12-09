@@ -751,7 +751,7 @@ pub(crate) fn create_job_for_task_inner<'a>(
             .await?;
         }
 
-        JobStepRepo::create_steps_tx(&mut *tx, &new_steps)
+        JobStepRepo::create_steps_tx(&mut tx, &new_steps)
             .await
             .context("Failed to create job steps")?;
 
