@@ -1,6 +1,6 @@
 # Retry on `type: task` steps — Design
 
-Revision 11 (2026-12-09). Builds on Phase A (PR #26, branch
+Revision 12 (2026-12-09). Builds on Phase A (PR #26, branch
 `fix/task-step-retry-timeout`), which makes `retry:` have no effect on a
 `type: task` step on every path. This spec makes it work. Branch
 `feat/task-step-retry`, stacked on Phase A while #26 is open.
@@ -54,6 +54,10 @@ The user accepted every recommendation of § 3.
 Revision 11 answers the tenth: a task row's deadline applies only at
 `retry_attempt > 0`, so an attempt-0 row keeps today's behaviour (§ 4.2);
 the retry loop beats at every unit of progress, not only per child (§ 4.6).
+Revision 12 answers the eleventh: the batch insert of `for_each` instances is
+split into statements of at most 1 000 rows (§ 4.3); every per-row loop that
+an `advance` runs beats the retry loop (§ 4.6); test 18c reproduces the
+round-10 order.
 
 ## 1. Problem
 
@@ -281,6 +285,12 @@ written only when the row is created, and only while the switch is on
   never writes it;
 - `for_each` expansion copies it from the placeholder to each instance row,
   with the other columns it copies.
+- **Batch insert capacity.** `JobStepRepo::create_steps_tx` writes all rows in
+  one `INSERT` with 30 bound parameters per row today, so a loop of more than
+  2 184 instances already fails at the 65 535-parameter limit. One more
+  column would lower that to 2 114. The insert is split into statements of
+  at most 1 000 rows, in the same transaction (one commit, as today), so no
+  loop that works today fails, and larger loops work too.
 
 A row with a template is **eligible**; only an eligible row can retry (§ 4.4).
 The template is the row's input at creation, so a workspace edit before the
@@ -384,14 +394,20 @@ failure is only in `error_message`.
 - **Health** (AGENTS.md, Operations tripwire). An `AliveGuard`, a beat per
   tick and per job, and a row `retry_wake` in `health::background_report`
   with recovery's stall threshold (`max(1800 s, 5 × sweep_interval_secs)`).
-  Inside the scope, code beats at every unit of progress, at any depth: the
-  task dispatch pass once per row it handles (a child created, or a failure
-  recorded), and the job creator once per flow step it prepares (pin
-  resolution, before the creation transaction). A retry child whose
-  initialisation creates 10 000 grandchildren, a batch of 10 000 render
-  failures, or one child with 200 cold pins is progress, not a stall. A
-  stall is one unit that takes longer than the threshold (one pin load, one
-  database call).
+  Inside the scope, code beats at every unit of progress, at any depth.
+  The rule: **every per-row loop that an `advance` runs calls
+  `retry_wake::beat()` once per iteration** (a no-op outside the scope).
+  Today these are: the task dispatch pass (per row: a child created or a
+  failure recorded), the approval dispatch (per row suspended or failed),
+  deferred resolution (per row), reconcile (per descendant), cascade's
+  apply (per change, so per `for_each` expansion) and the job creator (per
+  flow step prepared, pin resolution before the creation transaction). A
+  retry child whose initialisation creates 10 000 grandchildren or suspends
+  2 000 approvals, a batch of 10 000 render failures, or one child with 200
+  cold pins is progress, not a stall. A stall is one unit that takes longer
+  than the threshold (one pin load, one database call). A new per-row loop
+  in `settlement/` or `job_creator.rs` follows the same rule (a line in
+  `job-lifecycle.md` § Retry Mechanism).
 - `RetryScheduled` for a `type: task` row does not advance the job (as for
   a worker row): the row waits for the retry loop.
 - Safe to repeat: `advance` is idempotent, and the claim lets one dispatcher
@@ -563,6 +579,10 @@ reachable once per attempt.
   memo (`job_ref_pin`, first writer wins) is written before the step stamp,
   so a dispatcher that then loses can still choose the commit for later
   steps. A retry does not resolve the ref again (§ 4.9).
+- **A long `advance` in recovery.** Recovery Phases 4.5 and 4.6 call
+  `advance` with one beat per job; an `advance` whose child initialisation
+  runs for longer than recovery's stall threshold makes `/livez` fail
+  today. The retry loop beats per row (§ 4.6); recovery is unchanged.
 - **Concurrent `advance` calls.** Two concurrent `advance` calls of one job
   can both see an approval (or an agent `ask_user`) step become `suspended`
   and both fire its hooks; an `advance` that runs between a cancel's job write
@@ -650,13 +670,20 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
     reached by propagation inside the retry-wake scope is dispatched.
 18b. Health: `background_report` has a `retry_wake` row; `unfit_loop` names
     it when it is stalled or stopped after it started. Inside the scope (beat
-    count, not wall time): a retry child whose initialisation creates
-    grandchildren beats once per child created; a batch whose rows all fail
-    to render beats once per row; a child with several statically pinned
-    steps beats once per step prepared. Outside the scope nothing beats.
-18c. Attempt 0 ignores `retry_at`: a task row of a task-level retry job that
-    cascade promoted after `create_retry_job` wrote its delay is dispatched
-    by the next `advance` (switch off and on), and the claim accepts it.
+    count, not wall time), one case per per-row loop of § 4.6: a retry child
+    whose initialisation creates grandchildren; a batch whose rows all fail
+    to render; a child with several statically pinned steps; a retry child
+    whose initialisation suspends several approvals; a job with several
+    deferred rows to resolve; an advance that reconciles several
+    descendants. Each beats once per row. Outside the scope nothing beats.
+18d. Batch insert: a `for_each` of 2 150 instances expands (more than one
+    insert statement, one transaction); a failure in the second statement
+    leaves no instance row and the placeholder not started.
+18c. Attempt 0 ignores `retry_at`, in the round-10 order: cascade promotes a
+    task row of a task-level retry job to `ready`; then `create_retry_job`'s
+    delay update runs; the row is at attempt 0 with a future `retry_at`
+    (asserted); the next ordinary `advance` creates its child (switch off and
+    on), and the claim accepts it.
 19. The user cancels the current child and its worker holds the
     acknowledgement past the step timeout: the timeout fails the step
     ("Step timed out", no retry), no second child is created, and the child's
