@@ -1,6 +1,6 @@
 # Retry on `type: task` steps — Design
 
-Revision 3 (2026-12-09). Builds on Phase A (PR #26, branch
+Revision 4 (2026-12-09). Builds on Phase A (PR #26, branch
 `fix/task-step-retry-timeout`), which makes `retry:` have no effect on a
 `type: task` step on every path. This spec makes it work. Branch
 `feat/task-step-retry`, stacked on Phase A while #26 is open.
@@ -14,6 +14,11 @@ instances included (§ 4.3); a timeout over a terminal child fails the step
 (§ 4.4); the wake-up runs only the task dispatch pass (§ 4.6); reconcile and
 approval handling stay unchanged; pre-existing gaps of job creation and
 terminal handling are known limits (§ 5.1).
+Revision 4 answers the third: the wake-up is a full `advance` again (§ 4.6);
+an unstamped child is current while its row has no stamped child (§ 4.1);
+the dispatcher finishes a child that settled at creation (§ 4.2); the
+compensation after an initialisation error keeps a cancel (§ 4.2); a retry
+does not resolve a templated task ref again (§ 4.9).
 
 ## 1. Problem
 
@@ -123,19 +128,24 @@ A new column, `job.parent_step_attempt INTEGER NULL` (migration 056). A
 `type: task` child carries the `retry_attempt` of the parent row it was
 created for, written by the child's own `INSERT`.
 
-- The **attempt of a child** is `COALESCE(parent_step_attempt, 0)`: a child
-  created before migration 056, or by a replica that runs an older release,
-  counts as attempt 0.
-- **Current child** of a step: the job with the step's `parent_job_id` and
-  `parent_step_name` whose attempt equals the row's `retry_attempt`. Every
-  other live child of the step is a **stale child**.
-- At most one child per attempt from this release: the claim (§ 4.2) is a
+- **Current child** of a step: the child (same `parent_job_id` and
+  `parent_step_name`) stamped with the row's `retry_attempt`. When no such
+  stamped child exists, every **unstamped** child of the step (created before
+  migration 056, or by a replica that runs an older release) is current: the
+  Phase A status-only rule. Every other live child of the step is a **stale
+  child**.
+- At most one stamped child per attempt: the claim (§ 4.2) is a
   compare-and-set on the attempt, and every retry increments `retry_attempt`.
-- A legacy row whose attempt was already spent (a timeout before Phase A set
-  it to 1 while child 0 still ran): child 0 counts as attempt 0, so it is
-  stale; Phase 2.1 cancels it and its result changes nothing. The row's
-  attempt-1 child (dispatched by this release, stamped 1) is current. Such a
-  row has no template, so it never retries again (§ 4.4).
+- Legacy rows (a timeout before Phase A reset a row to `ready` at attempt 1
+  while child 0 still ran) are ambiguous, and the rule keeps them as Phase A
+  does:
+  - if this release dispatches attempt 1, its child is stamped 1, so
+    unstamped child 0 is stale: Phase 2.1 cancels it and its result changes
+    nothing;
+  - if an older release already dispatched attempt 1 (unstamped), both
+    unstamped children are current, and either can settle the step (Phase A,
+    decision 8 "Known limit"); neither is cancelled while the step runs.
+- Such a row has no template, so it never retries again (§ 4.4).
 
 Why a stamp on the child, and not a `job_step.current_child_job_id` pointer:
 the stamp is written by the same `INSERT` as the child, and every child keeps
@@ -188,6 +198,18 @@ Results:
   earlier attempt loses its claim. A child becomes stale only later, when a
   timeout retries its step while it is live (§ 4.4).
 - A child creation error before the commit is a failure before the claim.
+- **A child that settled at creation** (`CreatedJob` reports
+  `terminal_at_creation`): the dispatch pass returns its id, and its caller
+  runs the child's terminal handling (`Settlement::job_created`, as every
+  other creation entry point does), whatever the parent step's status by
+  then. Today dispatch only logs it and relies on `reconcile`, which needs
+  the parent step still `running`; a timeout during the child's
+  initialisation can make the child stale before it settles (§ 4.4).
+- **An initialisation error after the commit:** the compensation marks the
+  child `failed` only while it is still `pending`/`running`
+  (`mark_failed_tx` gets a status check, and the steps are failed only if
+  it applied). A child that a user cancelled during its initialisation stays
+  `cancelled`, so its step is not retried (D1).
 - The display input (`$display`, bucket C when the owner differs) is written
   in the claim, so a lost dispatcher never overwrites it.
 - `mark_running_if_pending_server` (parent `pending` → `running`) stays after
@@ -262,12 +284,15 @@ failure is only in `error_message`.
 
 ### 4.5 Child results check the attempt
 
-- **Child `completed`:** `mark_completed_if_running` adds
-  `AND retry_attempt = $child_attempt`.
+- **Child `completed`:** `mark_completed_if_running` adds the current-child
+  check: `AND retry_attempt = $stamp` for a stamped child; for an unstamped
+  child, `AND NOT EXISTS` a child stamped with the row's `retry_attempt`
+  (§ 4.1).
 - **Child `cancelled`:** `mark_cancelled` the same. Without it, Phase 2.1's
   cancel of a stale child would cancel the next attempt's step.
 - **Child `failed`:** `fail_or_retry` through `Settlement::step_failed`
-  (§ 4.4), so the `[retry]` / exhausted lines go to the parent's server log as
+  (§ 4.4) with the same check on the locked row (an unstamped child's row
+  never retries: it has no template), so the `[retry]` / exhausted lines go to the parent's server log as
   for any step. `RetryScheduled` → start the wake-up (§ 4.6); `Failed` →
   advance the parent; `NotApplied` → log "child result not applied", advance.
 - **`agent_tool` children:** unchanged.
@@ -278,22 +303,24 @@ failure is only in `error_message`.
   `retry_at = clock_timestamp() + make_interval(secs => $delay)` after it
   holds its locks, on the clock that the claim compares against. This
   applies to every step.
-- **Narrow wake.** A new `Settlement::dispatch_due_task_steps(job)` resolves
-  the job's config (as `advance` does, pins included) and runs only the task
-  dispatch pass. It runs no cascade, no approval dispatch and no terminal
-  handling, so it adds no concurrent caller to those. A dispatch failure
-  re-orchestrates as today (`fail_task_step`).
+- **The wake is a full `Settlement::advance(job)`.** It must do all that an
+  event does: a dispatch failure can promote an approval or settle the job
+  (terminal handling, propagation to its own parent), a child can settle at
+  creation, and a permanent pin error settles the job `failed` and continues
+  to its terminal handling. A transient pin error leaves the row due.
 - **Fast path.** On `RetryScheduled` for a `type: task` row, the replica
-  spawns a task that sleeps the delay plus 1 s and then calls the narrow
-  wake. A stopped replica loses its timers.
-- **Durable path.** New recovery Phase 4.7 (leader): the narrow wake for
-  every `pending`/`running` job that has a `ready`, non-deferred `type: task`
-  row with `retry_at <= NOW()`. Bounded and resumable like Phase 4.6
+  spawns a task that sleeps the delay plus 1 s and then calls `advance`. A
+  stopped replica loses its timers.
+- **Durable path.** New recovery Phase 4.7 (leader): `advance` every
+  `pending`/`running` job that has a `ready`, non-deferred `type: task` row
+  due for at least 10 s (`retry_at <= NOW() - 10 s`, so it rarely runs at the
+  same time as the timer). Bounded and resumable like Phase 4.6
   (`StalledSweepBounds`, a cursor, one beat per job; a failed listing is
-  logged and the sweep goes on). A wake that could not load the job's pin
-  leaves the row due, so the next sweep tries again.
-- Both are safe to repeat: the claim lets one dispatcher win. A timer that
-  fires on a terminal job does nothing.
+  logged and the sweep goes on).
+- Both are safe to repeat: `advance` is idempotent, and the claim lets one
+  dispatcher win. A timer that fires on a terminal job does nothing.
+- The wake is one more caller of `advance`; two concurrent `advance` calls
+  can both fire an approval's `on_suspended` (§ 5.1).
 - The listing reads `ready` rows, which are few. The implementation checks its
   plan; a new index, if one is needed, goes in its own migration (AGENTS.md,
   Database tripwire).
@@ -301,14 +328,15 @@ failure is only in `error_message`.
 ### 4.7 Stale children
 
 - **Phase 2.1:** `JobRepo::list_orphaned_task_children` lists a live
-  `type: task` child when its parent step is not `running`, OR when the
-  child's attempt (§ 4.1) differs from the step's `retry_attempt`.
+  `type: task` child when it is not a current child (§ 4.1): its parent step
+  is not `running`, OR it is stamped with another attempt than the step's
+  `retry_attempt`, OR it is unstamped and a child stamped with the step's
+  `retry_attempt` exists.
 - The stale child's `propagate` is a no-op (§ 4.5); the parent is advanced.
 - **Reconcile** (`get_settled_descendants_with_running_parent_step`) is
-  unchanged. A child that settles at creation is the current child (§ 4.2),
-  under a `running` step, so reconcile finds it as today; a stale child was
-  live when it became stale, so its own settlement runs its terminal
-  handling.
+  unchanged. A child that settles at creation gets its terminal handling from
+  its dispatcher (§ 4.2); a child that was live when it became stale gets it
+  from its own settlement.
 - **Bounds:** Phase 2.1 and Phase 4.7 do at most 50 jobs per sweep and start
   no new work after 60 s. Under a backlog, a cancel or a wake-up waits for a
   later sweep; there is no one-sweep bound.
@@ -341,8 +369,10 @@ failure is only in `error_message`.
 - **`for_each` with a task action:** each instance row retries its own child;
   the placeholder never retries (Phase A).
 - **Pinned task (`ref:`, templated ref):** the task stamp stays on the row
-  through `fail_or_retry`, so every attempt runs the same commit; a retry
-  does not resolve the ref again.
+  through `fail_or_retry`, so every attempt runs the same commit. A retry
+  (`retry_attempt > 0`) never renders a templated task ref again: attempt 0
+  claimed the row, and the claim comes after the ref is resolved, so a row
+  without a stamp at a retry resolved to "no ref" and stays unpinned.
 - **Unpinned task:** a same-workspace child of an unpinned parent takes the
   parent's revision at every attempt. A cross-workspace child takes the other
   workspace's current revision at each dispatch, as the first attempt does.
@@ -387,8 +417,8 @@ failure is only in `error_message`.
   stale child that settles can settle a later attempt). The docs say to turn
   the switch on only after the upgrade.
 - **Rollback** after the switch was on: turn the switch off, then wait until
-  no non-terminal job has an eligible task row (a query in the operations
-  docs), or cancel those jobs. Only then downgrade: an older release has no
+  no `pending`/`running` job has a row with an `input_template` (task or
+  still deferred; a query in the operations docs), or cancel those jobs. Only then downgrade: an older release has no
   wake-up, so a waiting row whose job has no other live step would stay
   `ready`.
 - Workers: no change. The UI is embedded in the server.
@@ -404,9 +434,6 @@ reachable once per attempt.
   creation). A stop in between leaves a `pending` child; if its only root is
   an approval, nothing starts it, and the parent step waits until its step
   timeout (none by default).
-- **A cancel during a child's initialisation.** If initialisation then
-  errors, its compensation marks the child `failed` without a status check;
-  with retry, that failure can schedule another attempt.
 - **A terminal child whose result is not delivered.** A stop after the
   child's last step but before its terminal handling, or between its
   terminal-handling claim and `propagate`, leaves the parent step `running`
@@ -417,8 +444,8 @@ reachable once per attempt.
   steps. A retry does not resolve the ref again (§ 4.9).
 - **Approval writes.** Two concurrent `advance` calls can both fire
   `on_suspended`; a slow approval render failure and the approval message
-  write are not guarded on the step's status. The narrow wake (§ 4.6) adds no
-  such caller.
+  write are not guarded on the step's status. The wake (§ 4.6) is one more
+  `advance` caller; Phase 4.7's 10 s margin keeps it apart from the timer.
 
 ## 6. Tests (each one RED before its fix)
 
@@ -440,8 +467,9 @@ stroem-db:
 5. `mark_completed_if_running` and `mark_cancelled` with an earlier attempt:
    nothing written; an unstamped child counts as attempt 0.
 6. `list_orphaned_task_children`: lists a stamped child of an earlier attempt
-   under a `running` step, and an unstamped child under a row at attempt 1;
-   not the current child, not an unstamped child under a row at attempt 0.
+   under a `running` step, and an unstamped child when a child stamped with
+   the row's attempt exists; not the current child, not an unstamped child
+   when no stamped child exists (row at attempt 0 or 1).
 7. The Phase 4.7 listing: a due row is listed; a row not yet due, a deferred
    row, a row of a terminal job are not; the cursor reaches a second page.
 8. `fail_or_retry` writes `retry_at` from `clock_timestamp()` after a held
@@ -449,65 +477,77 @@ stroem-db:
 9. `create_retry_job`'s update keeps a later step deadline.
 10. The deferred resolve keeps the row's template and writes a task budget only
     with a template; `for_each` expansion copies the template.
+11. The compensation after an initialisation error leaves a `cancelled` child
+    `cancelled`.
 
 stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
 
-11. The child fails once, then succeeds: the step and the job complete; two
+12. The child fails once, then succeeds: the step and the job complete; two
     children with attempts 0 and 1; one `retry_history` entry that names the
     first child.
-12. Every attempt fails (`max_attempts: 2`): two children; the step fails;
+13. Every attempt fails (`max_attempts: 2`): two children; the step fails;
     `retry_history` has exactly one entry and `error_message` names the second
     child; the parent's `on_error` fires once; with `continue_on_failure` the
     job completes.
-13. Action-level `retry:` on a `type: task` action retries; `max_attempts: 50`
+14. Action-level `retry:` on a `type: task` action retries; `max_attempts: 50`
     on the action is clamped to 10 executions (D9).
-14. Timeout retry: the next child starts (retry `delay` forced due in the
+15. Timeout retry: the next child starts (retry `delay` forced due in the
     fixture); Phase 2.1 cancels the earlier child although the step is
-    `running`; that cancel leaves the next attempt `running`.
-15. A stale child that completes after the next attempt started does not
+    `running`; that cancel leaves the next attempt `running`. A timeout
+    during a child's initialisation makes it stale; when it then settles at
+    creation, it still gets its terminal handling.
+16. A stale child that completes after the next attempt started does not
     settle the step; the current child's result does.
-16. Delay: a sibling step that settles before `retry_at` does not dispatch the
+17. Delay: a sibling step that settles before `retry_at` does not dispatch the
     waiting row; Phase 4.7 dispatches it after `retry_at` (moved into the past
-    by SQL); the timer dispatches it after a 1 s delay without a sweep; the
-    wake does not run approval dispatch.
-17. The user cancels the current child and its worker holds the
+    by SQL); the timer dispatches it after a 1 s delay without a sweep.
+    Through both wake paths: a retry child that settles at creation (every
+    step skipped) settles the step; a render failure during the wake promotes
+    an approval successor and suspends it, and, as the last step of a nested
+    job, settles that job and propagates to its parent; a permanent pin error
+    during the backoff settles the job and propagates.
+18. The user cancels the current child and its worker holds the
     acknowledgement past the step timeout: the timeout fails the step
     ("Step timed out", no retry), no second child is created, and the child's
-    late propagation changes nothing.
-18. A dispatch failure (render error): the step fails, no retry.
-19. The parent is cancelled while a row waits, and while a dispatcher is
+    late propagation changes nothing. A child cancelled during its
+    initialisation, which then errors, stays `cancelled` and is not retried.
+19. A dispatch failure (render error): the step fails, no retry.
+20. The parent is cancelled while a row waits, and while a dispatcher is
     between its render and its claim: the row is `cancelled`, not `failed`,
     and no child is created.
-20. A child creation error before the commit: the row fails from `ready`; no
+21. A child creation error before the commit: the row fails from `ready`; no
     row is left `running` without a child.
-21. Input: a literal that looks like a template, and a cross-workspace
+22. Input: a literal that looks like a template, and a cross-workspace
     connection field, render the same on attempt 2 as on attempt 1; a flow
     edit after job creation does not change attempt 1 or 2.
-22. `for_each` over a task action: one instance retries, the others do not;
+23. `for_each` over a task action: one instance retries, the others do not;
     the placeholder never retries.
-23. A pinned task step: the second child has the same revision. A templated
+24. A pinned task step: the second child has the same revision. A templated
     ref: a row created with the switch off and resolved after it is turned on
-    does not retry.
-24. A `type: file` input reaches the second child.
-25. Compatibility: a row with no template never retries (child failure and
-    timeout); a legacy row at attempt 1 with a live unstamped child: Phase 2.1
-    cancels that child, its result changes nothing, the attempt-1 child
-    settles the step.
-26. Switch off: no budget and no template on new task rows; behaviour as
+    does not retry; a templated task ref that rendered empty on attempt 0 and
+    would render a tag on attempt 1 stays unpinned.
+25. A `type: file` input reaches the second child.
+26. Compatibility: a row with no template never retries (child failure and
+    timeout); a legacy row at attempt 1 with a live unstamped child 0,
+    dispatched by this release: Phase 2.1 cancels child 0, its result changes
+    nothing, the stamped attempt-1 child settles the step; the same row with
+    an unstamped attempt-1 child from an older release: neither child is
+    cancelled while the step runs, and the first result settles it.
+27. Switch off: no budget and no template on new task rows; behaviour as
     Phase A.
-27. Each failed child fires its own task-level `on_error` (D3 as
+28. Each failed child fires its own task-level `on_error` (D3 as
     recommended).
-28. The job detail API returns `child_jobs[].attempt`.
+29. The job detail API returns `child_jobs[].attempt`.
 
 Other crates and the UI:
 
-29. stroem-common validation: no warning for `retry:` on a `type: task` step
+30. stroem-common validation: no warning for `retry:` on a `type: task` step
     or action (the Phase A test, inverted).
-30. `job_creator` unit tests: `build_step` writes the clamped budget and the
+31. `job_creator` unit tests: `build_step` writes the clamped budget and the
     template for a task action with the switch on, and neither with it off.
-31. UI (vitest): the child job links show the attempt when a step has more
+32. UI (vitest): the child job links show the attempt when a step has more
     than one child (D7).
-32. `tests/e2e.sh` (switch on): a child task that fails on its first run (a
+33. `tests/e2e.sh` (switch on): a child task that fails on its first run (a
     marker file) and succeeds on the second.
 
 ## 7. Documentation
