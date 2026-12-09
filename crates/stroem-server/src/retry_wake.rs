@@ -25,7 +25,16 @@ tokio::task_local! {
 
 /// Run `f` inside the retry-wake scope, beating `beat` at each unit of
 /// progress that `f` reports through [`beat`].
+///
+/// The first scope installs [`beat`] as the stroem-common render progress
+/// hook: every `vals` process call of a render inside the scope is one unit
+/// of progress (step input fields, defaults, JSON values, `when`,
+/// `for_each`, approval messages: spec § 4.6).
 pub async fn scope<F: Future>(beat: Arc<Heartbeat>, f: F) -> F::Output {
+    static RENDER_HOOK: std::sync::Once = std::sync::Once::new();
+    RENDER_HOOK.call_once(|| {
+        stroem_common::template::set_render_progress_hook(self::beat);
+    });
     RETRY_WAKE.scope(beat, f).await
 }
 
@@ -134,6 +143,9 @@ async fn check_legacy_rows_once(
 pub async fn warn_legacy_rows(state: &AppState) -> Result<Vec<(Uuid, String)>> {
     let rows = stroem_db::JobRepo::list_legacy_task_rows(&state.pool).await?;
     for (job_id, step_name) in &rows {
+        // Outside the retry-wake scope (`beat()` is a no-op here): one unit
+        // of progress of the loop's own heartbeat per row logged (§ 4.6).
+        state.background_tasks.retry_wake_beat.beat();
         tracing::warn!(
             %job_id,
             step = %step_name,

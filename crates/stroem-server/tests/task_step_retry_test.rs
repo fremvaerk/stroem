@@ -658,6 +658,38 @@ tasks:
         depends_on: [first]
         when: "{{ true }}"
         for_each: "{{ [1] | json_encode() }}"
+  # A chain behind a false `when`: one cascade skips it one step per pass.
+  skipchain2:
+    flow:
+      first:
+        action: work
+      head:
+        action: work
+        depends_on: [first]
+        when: "{{ false }}"
+      s2:
+        action: work
+        depends_on: [head]
+  skipchain5:
+    flow:
+      first:
+        action: work
+      head:
+        action: work
+        depends_on: [first]
+        when: "{{ false }}"
+      s2:
+        action: work
+        depends_on: [head]
+      s3:
+        action: work
+        depends_on: [s2]
+      s4:
+        action: work
+        depends_on: [s3]
+      s5:
+        action: work
+        depends_on: [s4]
 "#;
 
 /// Workspace `owner`: a task with a connection-typed input, and a shared
@@ -3646,6 +3678,53 @@ async fn beats_per_skip_statement_of_the_cascade() -> Result<()> {
     Ok(())
 }
 
+/// T18b (spec § 4.6): the cascade relays a skip down a dependency chain one
+/// step per pass of its promote phase (each pass rebuilds the template
+/// context), and beats once per pass: a chain of 2 vs 5 steps behind a
+/// false `when`.
+#[tokio::test]
+async fn beats_per_pass_of_a_cascade_skip_chain() -> Result<()> {
+    let app = app_with(true).await?;
+    let (_, two) = beats_after_first(&app, "skipchain2").await?;
+    let (job_id, five) = beats_after_first(&app, "skipchain5").await?;
+    for s in ["head", "s2", "s3", "s4", "s5"] {
+        assert_eq!(step(&app.pool, job_id, s).await?.status, "skipped", "{s}");
+    }
+    // Per chain step (1): the promote pass that skips it (`cascade.rs`);
+    // the skips are one statement per reason, the `when` one render.
+    assert_beats_per_item(two, five, 3, 1);
+    Ok(())
+}
+
+/// T18b (spec § 4.6): every `vals` process call of a render reports one
+/// unit of progress (the stroem-common render progress hook, installed by
+/// the retry-wake scope), so a render with many `| vals` values (a step's
+/// input fields, templated defaults, JSON values, `when`, `for_each`, an
+/// approval message) beats once per call inside the scope: 1 vs 4 calls.
+/// Each call fails here (no `vals` binary, or the file is missing), so one
+/// render makes one call; the hook runs after the process call either way.
+#[tokio::test]
+async fn beats_per_vals_call_of_a_render() -> Result<()> {
+    async fn renders(n: usize) -> Result<u64> {
+        beats_of(async move {
+            for _ in 0..n {
+                let r = stroem_common::template::render_template(
+                    "{{ 'ref+file:///nonexistent-stroem-test/x.txt' | vals }}",
+                    &json!({}),
+                );
+                assert!(r.is_err(), "the reference does not resolve");
+            }
+            Ok(())
+        })
+        .await
+    }
+    let one = renders(1).await?;
+    let four = renders(4).await?;
+    // Per call (1): the render progress hook (`retry_wake::beat`).
+    assert_beats_per_item(one, four, 3, 1);
+    Ok(())
+}
+
 /// T18b: outside the scope nothing beats.
 #[tokio::test]
 async fn nothing_beats_outside_the_scope() -> Result<()> {
@@ -3757,6 +3836,49 @@ async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
     Ok(())
 }
 
+/// Make `job_id`'s `run` row a live legacy row: attempt 1 in retry backoff
+/// (due in an hour), without an input template.
+async fn make_legacy(app: &App, job_id: Uuid) -> Result<()> {
+    schedule_retry(&app.pool, job_id, "run", 1, 3600).await?;
+    sqlx::query("UPDATE job_step SET input_template = NULL WHERE job_id = $1")
+        .bind(job_id)
+        .execute(&app.pool)
+        .await?;
+    Ok(())
+}
+
+/// A new `retry-plain` job whose `run` row is a live legacy row.
+async fn legacy_row(app: &App) -> Result<Uuid> {
+    let job_id = execute(app, "retry-plain").await?;
+    make_legacy(app, job_id).await?;
+    Ok(job_id)
+}
+
+/// T27 (spec § 4.6): the legacy-row scan runs outside the retry scope and
+/// logs one warning per row, so it beats the loop's own heartbeat once per
+/// row: 1 vs 4 legacy rows.
+#[tokio::test]
+async fn the_legacy_scan_beats_per_row_warned() -> Result<()> {
+    let app = app_with(true).await?;
+    let hb = Arc::clone(&app.state.background_tasks.retry_wake_beat);
+    let scan_beats = || async {
+        let before = hb.beats();
+        let rows = stroem_server::retry_wake::warn_legacy_rows(&app.state).await?;
+        anyhow::Ok((rows.len(), hb.beats() - before))
+    };
+    legacy_row(&app).await?;
+    let (rows, one) = scan_beats().await?;
+    assert_eq!(rows, 1);
+    for _ in 0..3 {
+        legacy_row(&app).await?;
+    }
+    let (rows, four) = scan_beats().await?;
+    assert_eq!(rows, 4);
+    // Per row (1): its warning (`retry_wake::warn_legacy_rows`).
+    assert_beats_per_item(one, four, 3, 1);
+    Ok(())
+}
+
 /// T27 (leader warning): a leader tick whose legacy scan fails (the
 /// database unreachable) runs no tick, so a due legacy row is not
 /// dispatched before a scan has named it; the next leader tick scans, warns
@@ -3767,6 +3889,9 @@ async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
 #[tokio::test]
 async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
     let app = app_with(true).await?;
+    // Live at attempt 0 (its child runs) until it turns legacy after the
+    // scan, below.
+    let late = execute(&app, "retry-plain").await?;
     let legacy = execute(&app, "retry-plain").await?;
     schedule_retry(&app.pool, legacy, "run", 1, -1).await?;
     sqlx::query("UPDATE job_step SET input_template = NULL WHERE job_id = $1")
@@ -3820,8 +3945,20 @@ async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
         "{warnings:?}"
     );
 
+    // A legacy row that turns up after the scan (an older replica during a
+    // direct rolling upgrade) is not named: one scan per process.
+    make_legacy(&app, late).await?;
+    assert!(
+        JobRepo::list_legacy_task_rows(&app.pool)
+            .await?
+            .iter()
+            .any(|(j, _)| *j == late),
+        "the late row is a live legacy row"
+    );
     stroem_server::retry_wake::leader_tick(&app.state, &mut ls).await?;
-    assert_eq!(legacy_warnings(&captured).len(), 1, "once per process");
+    let warnings = legacy_warnings(&captured);
+    assert_eq!(warnings.len(), 1, "once per process: {warnings:?}");
+    assert!(!warnings[0].contains(&late.to_string()), "{warnings:?}");
     Ok(())
 }
 

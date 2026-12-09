@@ -394,6 +394,10 @@ fn phase_promote(
     let mut all_changes = Vec::new();
     loop {
         let ctx = build_ctx(snap);
+        // One unit of progress per pass (task step retry spec § 4.6): a skip
+        // relays down a chain one step per pass, and each pass rebuilds the
+        // context. A task-local heartbeat, not a database call.
+        crate::retry_wake::beat();
         let mut batch = Vec::new();
         for r in snap
             .rows
@@ -640,6 +644,8 @@ pub fn run(
     let mut passes = 0usize;
     loop {
         passes += 1;
+        // One unit of progress per fixpoint pass (spec § 4.6; task-local).
+        crate::retry_wake::beat();
         debug_assert!(passes <= bound, "cascade pass bound exceeded");
         if passes > bound {
             tracing::warn!(job_id = %job.job_id, "Cascade pass bound ({}) reached — breaking", bound);

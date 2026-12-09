@@ -10,6 +10,23 @@ use crate::template_error::{TemplateError, ValsFailure, ValsFailureKind};
 /// Name the `vals` filter is registered under.
 pub(crate) const VALS_FILTER: &str = "vals";
 
+/// The render progress hook ([`set_render_progress_hook`]); unset = no-op.
+static RENDER_PROGRESS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Install `hook`, called once after each `vals` process call of any render
+/// (success or failure): the only part of a render that can wait. The
+/// server's retry loop counts it as progress (task step retry spec § 4.6).
+/// The first call wins; returns whether this call installed the hook.
+pub fn set_render_progress_hook(hook: fn()) -> bool {
+    RENDER_PROGRESS.set(hook).is_ok()
+}
+
+fn render_progress() {
+    if let Some(hook) = RENDER_PROGRESS.get() {
+        hook();
+    }
+}
+
 /// Tera filter that resolves `ref+` secret references via the vals CLI.
 ///
 /// Usage in templates: `{{ secret.KEY | vals }}`
@@ -39,7 +56,9 @@ pub(crate) fn vals_filter_with(
         .map_err(|_| fail(ValsFailureKind::BadOutput, String::new()))?;
     let mut cmd = std::process::Command::new("vals");
     cmd.args(["eval", "-f", "-", "-o", "json"]);
-    let output = run_with_deadline(cmd, Some(input_str.as_bytes()), &budget).map_err(|e| {
+    let output = run_with_deadline(cmd, Some(input_str.as_bytes()), &budget);
+    render_progress();
+    let output = output.map_err(|e| {
         if is_deadline_exceeded(&e) {
             fail(ValsFailureKind::TimedOut, String::new())
         } else {
@@ -2010,6 +2029,33 @@ mod tests {
             ),
             "{kind:?}"
         );
+    }
+
+    thread_local! {
+        static PROGRESS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_progress() {
+        PROGRESS_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Task step retry spec § 4.6: each `vals` process call reports one
+    /// unit of render progress, success or failure; a value that starts no
+    /// process reports none. Counted per thread: other tests call `vals` too.
+    #[test]
+    fn each_vals_process_call_reports_render_progress() {
+        set_render_progress_hook(count_progress);
+        let before = PROGRESS_CALLS.with(std::cell::Cell::get);
+        for _ in 0..3 {
+            // A missing local file: the process runs (or cannot start), and fails.
+            let r = vals_direct(tera::Value::from(
+                "ref+file:///nonexistent-stroem-test/x.txt",
+            ));
+            assert!(r.is_err());
+        }
+        assert!(vals_direct(tera::Value::from("plain")).is_ok());
+        assert!(vals_direct(tera::Value::from(42)).is_ok());
+        assert_eq!(PROGRESS_CALLS.with(std::cell::Cell::get) - before, 3);
     }
 
     #[test]
