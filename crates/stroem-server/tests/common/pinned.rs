@@ -762,6 +762,17 @@ impl PinnedFixture {
     /// fixture commit (`Commits::etl_release`), created through the pinned
     /// creation path on this (primary) replica — which warms ITS PinStore only.
     pub async fn create_pinned_etl_job(&self, task: &str) -> Result<Uuid> {
+        self.create_pinned_etl_job_with(task, JobDefaults::default())
+            .await
+    }
+
+    /// [`Self::create_pinned_etl_job`] with the given creation defaults
+    /// (e.g. the server's, `state.job_defaults()`).
+    pub async fn create_pinned_etl_job_with(
+        &self,
+        task: &str,
+        defaults: JobDefaults,
+    ) -> Result<Uuid> {
         let pinned = self
             .mgr()
             .pins()
@@ -780,7 +791,7 @@ impl PinnedFixture {
             "release/2.3",
             CreationMode::Normal,
             None,
-            JobDefaults::default(),
+            defaults,
             stroem_server::input_files::FileGrant::Indirect,
         )
         .await

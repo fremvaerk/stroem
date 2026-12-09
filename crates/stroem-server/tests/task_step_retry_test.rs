@@ -2186,7 +2186,7 @@ async fn loop_created_with_the_switch_on_retries_after_it_went_off() -> Result<(
 /// `etl` main for T25: a `type: task` action whose templated ref reads the
 /// step input, a `nightly` of its own (release/2.3 has another), and the
 /// retry flows.
-const TR_MAIN_ACTIONS: &str = "\nactions:\n  call-nightly-at:\n    type: task\n    task: nightly\n    ref: \"{{ input.branch }}\"\n";
+const TR_MAIN_ACTIONS: &str = "\nactions:\n  call-nightly-at:\n    type: task\n    task: nightly\n    ref: \"{{ input.branch }}\"\n  call-main:\n    type: task\n    task: nightly\n";
 
 /// Appended to `ETL_MAIN`'s `tasks:` section (its last key).
 const TR_MAIN_TASKS: &str = r#"
@@ -2221,6 +2221,13 @@ const TR_MAIN_TASKS: &str = r#"
         retry:
           max_attempts: 3
           delay: 1s
+  retry-main:
+    flow:
+      call:
+        action: call-main
+        retry:
+          max_attempts: 3
+          delay: 1h
 "#;
 
 async fn tr_fixture(task_step_retry: bool) -> Result<PinnedFixture> {
@@ -2646,10 +2653,9 @@ async fn beats_per_grandchild_created_in_a_retry_childs_initialisation() -> Resu
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 2);
     assert_eq!(children(&app.pool, kids[1].job_id).await?.len(), 3);
-    assert!(
-        beats >= 4,
-        "one retry child and three grandchildren: {beats}"
-    );
+    // A row dispatched per job created (`run`, then each `fan[i]`: 1 + 3),
+    // a flow step prepared per job (1 + 3), the loop's expansion (1 change).
+    assert!(beats >= 9, "{beats}");
     Ok(())
 }
 
@@ -2669,7 +2675,8 @@ async fn beats_per_row_of_a_batch_that_fails_to_render() -> Result<()> {
         2,
         "no retry child"
     );
-    assert!(beats >= 2, "{beats}");
+    // A failure recorded per row (2), the loop's own outcome (1 change).
+    assert!(beats >= 3, "{beats}");
     Ok(())
 }
 
@@ -2681,7 +2688,8 @@ async fn beats_per_flow_step_prepared_by_the_creator() -> Result<()> {
     schedule_retry(&app.pool, parent, "run", 1, -1).await?;
     let beats = beats_of(app.state.settlement().advance(parent)).await?;
     assert_eq!(children(&app.pool, parent).await?.len(), 2);
-    assert!(beats >= 3, "{beats}");
+    // The dispatched row (1) and the child's three flow steps (3).
+    assert!(beats >= 4, "{beats}");
     Ok(())
 }
 
@@ -2701,8 +2709,9 @@ async fn beats_per_approval_suspended_in_a_retry_childs_initialisation() -> Resu
             "suspended"
         );
     }
-    // Three flow steps prepared plus three approvals suspended.
-    assert!(beats >= 6, "{beats}");
+    // The dispatched row (1), three flow steps prepared (3), three approvals
+    // suspended (3).
+    assert!(beats >= 7, "{beats}");
     Ok(())
 }
 
@@ -2731,7 +2740,9 @@ async fn beats_per_descendant_reconciled() -> Result<()> {
     for name in ["a", "b", "c"] {
         assert_eq!(step(&app.pool, parent, name).await?.status, "completed");
     }
-    assert!(beats >= 3, "{beats}");
+    // Three descendants (3) and the cascade change each one's outcome
+    // applies to the parent (3).
+    assert!(beats >= 6, "{beats}");
     Ok(())
 }
 
@@ -2822,5 +2833,212 @@ async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
 
     let warned = stroem_server::retry_wake::warn_legacy_rows(&app.state).await?;
     assert_eq!(warned, vec![(legacy, "run".to_string())]);
+    Ok(())
+}
+
+/// `etl` release/2.3 with a retrying `type: task` step one level down
+/// (`nest-retry-wrapper` → `retry-wrapper` → `nightly`).
+fn tr_release() -> String {
+    assert_eq!(ETL_RELEASE.matches("\ntasks:\n").count(), 1);
+    let release = ETL_RELEASE.replacen(
+        "\ntasks:\n",
+        "\n  run-retry-wrapper:\n    type: task\n    task: retry-wrapper\ntasks:\n",
+        1,
+    );
+    format!(
+        "{release}  retry-wrapper:
+    flow:
+      call:
+        action: call-local
+        retry:
+          max_attempts: 3
+          delay: 1h
+  nest-retry-wrapper:
+    flow:
+      outer:
+        action: run-retry-wrapper
+"
+    )
+}
+
+async fn tr_wake_fixture() -> Result<PinnedFixture> {
+    pinned_workspace_fixture(PinnedFixtureOpts {
+        etl_main: Some(format!(
+            "{}{TR_MAIN_TASKS}",
+            ETL_MAIN.replacen("\nactions:\n", TR_MAIN_ACTIONS, 1)
+        )),
+        etl_release: Some(tr_release()),
+        task_step_retry: true,
+        ..Default::default()
+    })
+    .await
+}
+
+/// A pinned `nest-retry-wrapper` whose `retry-wrapper` child waits for its
+/// attempt 1 (not due: `delay: 1h`). Returns `(top, mid)`.
+async fn pinned_waiting_retry(fx: &PinnedFixture) -> Result<(Uuid, Uuid)> {
+    let top = fx
+        .create_pinned_etl_job_with("nest-retry-wrapper", fx.state.job_defaults())
+        .await?;
+    let mid = children(&fx.pool, top).await?[0].job_id;
+    let leaf = children(&fx.pool, mid).await?[0].job_id;
+    fail_child_on(&fx.pool, &fx.state, leaf, "a").await?;
+    let call = step(&fx.pool, mid, "call").await?;
+    assert_eq!(
+        (call.status.as_str(), call.retry_attempt),
+        ("ready", 1),
+        "{:?}",
+        call.error_message
+    );
+    Ok((top, mid))
+}
+
+/// T18 (through the tick): a PERMANENT error of the job's own pin during a
+/// backoff settles the job `failed`, and the failure reaches its parent.
+#[tokio::test]
+async fn a_permanent_pin_error_during_a_backoff_settles_the_job_and_propagates() -> Result<()> {
+    let fx = tr_wake_fixture().await?;
+    let (top, mid) = pinned_waiting_retry(&fx).await?;
+    // The job's commit is gone (force-push + gc) while its retry waits.
+    sqlx::query("UPDATE job SET revision = $1 WHERE job_id = $2")
+        .bind("0123456789abcdef0123456789abcdef01234567")
+        .bind(mid)
+        .execute(&fx.pool)
+        .await?;
+    make_due(&fx.pool, mid).await?;
+
+    assert_eq!(tick_once(&fx.state).await?, 1);
+    assert_eq!(job(&fx.pool, mid).await?.status, "failed");
+    assert_eq!(children(&fx.pool, mid).await?.len(), 1, "no retry child");
+    assert_ne!(step(&fx.pool, mid, "call").await?.status, "ready");
+    assert_eq!(step(&fx.pool, top, "outer").await?.status, "failed");
+    assert_eq!(job(&fx.pool, top).await?.status, "failed");
+    assert_eq!(tick_once(&fx.state).await?, 0);
+    Ok(())
+}
+
+/// T18 (through the tick): a TRANSIENT pin error (a cold replica while git
+/// is down) leaves the row due, and the cursor moves on: the next due job
+/// is woken in the same tick. Once git is back, a tick dispatches it.
+#[tokio::test]
+async fn a_transient_pin_error_leaves_the_row_due_and_the_tick_goes_on() -> Result<()> {
+    let fx = tr_wake_fixture().await?;
+    let (_top, mid) = pinned_waiting_retry(&fx).await?;
+    // An unpinned job with a waiting retry AFTER `mid` in cursor order.
+    let other = loop {
+        let job_id = execute_etl(&fx.router, "retry-main").await?;
+        if job_id > mid {
+            break job_id;
+        }
+    };
+    let leaf = children(&fx.pool, other).await?[0].job_id;
+    fail_child_on(&fx.pool, &fx.state, leaf, "a").await?;
+    assert_eq!(step(&fx.pool, other, "call").await?.retry_attempt, 1);
+    make_due(&fx.pool, mid).await?;
+    make_due(&fx.pool, other).await?;
+
+    let cold = fx.second_replica_with(true).await?;
+    fx.etl.break_remote();
+    let mut cursor = None;
+    let n = stroem_server::retry_wake::tick(&cold.state, &mut cursor).await?;
+    assert_eq!(n, 2);
+    let call = step(&fx.pool, mid, "call").await?;
+    assert_eq!(
+        (call.status.as_str(), call.retry_attempt),
+        ("ready", 1),
+        "{:?}",
+        call.error_message
+    );
+    assert_eq!(children(&fx.pool, mid).await?.len(), 1);
+    assert!(matches!(
+        job(&fx.pool, mid).await?.status.as_str(),
+        "pending" | "running"
+    ));
+    assert_eq!(children(&fx.pool, other).await?.len(), 2, "the next job");
+
+    fx.etl.restore_remote();
+    let n = stroem_server::retry_wake::tick(&cold.state, &mut cursor).await?;
+    assert_eq!(n, 1);
+    let kids = children(&fx.pool, mid).await?;
+    assert_eq!(kids.len(), 2);
+    assert_eq!(
+        kids[1].revision.as_deref(),
+        Some(fx.commits.etl_release.as_str())
+    );
+    Ok(())
+}
+
+/// T18b: deferred resolution beats once per deferred row.
+#[tokio::test]
+async fn beats_per_deferred_row_resolved() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let job_id = execute_etl(&fx.router, "retry-deferred-later").await?;
+    assert_eq!(step(&fx.pool, job_id, "call").await?.action_type, "deferred");
+    JobRepo::mark_running_if_pending_server(&fx.pool, job_id).await?;
+    JobStepRepo::mark_completed(&fx.pool, job_id, "first", Some(json!({}))).await?;
+    let settlement = fx.state.settlement();
+    let beats = beats_of(settlement.step_settled(job_id, "first")).await?;
+    let call = step(&fx.pool, job_id, "call").await?;
+    assert_eq!(call.status, "running", "{:?}", call.error_message);
+    // `call` promoted (1 change), resolved (1), dispatched (1), the child's
+    // flow step prepared (1).
+    assert!(beats >= 4, "{beats}");
+    Ok(())
+}
+
+/// T19 part 2 (spec § 4.2, D1): a child that a user cancels during its
+/// initialisation, and whose initialisation then errors, stays `cancelled`:
+/// the compensation does not fail it, and its step is not retried.
+#[tokio::test]
+async fn a_child_cancelled_during_initialisation_that_then_errors_stays_cancelled() -> Result<()> {
+    let app = app_with(true).await?;
+    // The cancel lands as the child commits (its row turns `cancelled` in
+    // the creation transaction); its initialisation then errors at its first
+    // approval suspension. The sequence counts the errors (it survives the
+    // rollback).
+    sqlx::raw_sql(
+        r#"
+CREATE SEQUENCE t19_errors;
+CREATE FUNCTION t19_cancel_child() RETURNS trigger AS $$
+BEGIN
+  IF NEW.parent_job_id IS NOT NULL THEN
+    UPDATE job SET status = 'cancelled', completed_at = NOW() WHERE job_id = NEW.job_id;
+  END IF;
+  RETURN NULL;
+END $$ LANGUAGE plpgsql;
+CREATE TRIGGER t19_cancel AFTER INSERT ON job
+  FOR EACH ROW EXECUTE FUNCTION t19_cancel_child();
+CREATE FUNCTION t19_fail_suspension() RETURNS trigger AS $$
+BEGIN
+  PERFORM nextval('t19_errors');
+  RAISE EXCEPTION 't19: suspension failed';
+END $$ LANGUAGE plpgsql;
+CREATE TRIGGER t19_fail BEFORE UPDATE ON job_step
+  FOR EACH ROW WHEN (NEW.status = 'suspended') EXECUTE FUNCTION t19_fail_suspension();
+"#,
+    )
+    .execute(&app.pool)
+    .await?;
+
+    let parent = execute(&app, "retry-three-gates").await?;
+    let errors: i64 = sqlx::query_scalar("SELECT last_value FROM t19_errors")
+        .fetch_one(&app.pool)
+        .await?;
+    let called: bool = sqlx::query_scalar("SELECT is_called FROM t19_errors")
+        .fetch_one(&app.pool)
+        .await?;
+    assert!(called && errors >= 1, "the child's initialisation errored");
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 1);
+    assert_eq!(kids[0].status, "cancelled");
+    for g in ["g1", "g2", "g3"] {
+        assert_ne!(step(&app.pool, kids[0].job_id, g).await?.status, "failed");
+    }
+    let run = step(&app.pool, parent, "run").await?;
+    assert_ne!(run.status, "ready", "{:?}", run.error_message);
+    assert_eq!(run.retry_attempt, 0);
+    make_due(&app.pool, parent).await?;
+    tick_once(&app.state).await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1, "no retry");
     Ok(())
 }
