@@ -215,7 +215,7 @@ function StepRow({
             {step.child_jobs && step.child_jobs.length > 0 && (
               <span className="flex flex-wrap items-center gap-1 text-xs text-muted-foreground/60">
                 child jobs:
-                {step.child_jobs.map((c) => (
+                {step.child_jobs.map((c, _i, all) => (
                   <Link
                     key={c.id}
                     to={`/jobs/${c.id}`}
@@ -225,6 +225,13 @@ function StepRow({
                   >
                     {c.workspace}/{c.task_name}
                     {c.ref ? ` ${formatPin(c.ref, c.revision)}` : ""}
+                    {/* Task step retry (D7): one child per attempt. Counted
+                        in executions, like the step's attempt badge. */}
+                    {all.length > 1 && c.attempt != null && (
+                      <span data-testid={`child-job-attempt-${c.id}`} className="ml-1">
+                        attempt {c.attempt + 1}
+                      </span>
+                    )}
                   </Link>
                 ))}
               </span>
