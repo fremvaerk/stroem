@@ -531,7 +531,7 @@ Enforced both server-side (recovery sweeper) and worker-side (process cancellati
 
 Strøm supports two layers of retry: **step-level retry** (retries the step in-place with backoff) and **task-level retry** (retries the entire task by creating a new job).
 
-Step-level and action-level `retry` have no effect on a step whose action is `type: task`: the step fails when its child job fails or when its `timeout` expires (the server then cancels the child job), and validation gives a warning. A task's own `retry` applies only when it runs as a top-level job. See [Retry + task actions](/guides/retry/#retry--task-actions).
+Step-level and action-level `retry` have no effect on a step whose action is `type: task`: the step fails when its child job fails or when its `timeout` expires (the server then cancels the child job), and validation gives a warning when the action is a local `type: task` action (not for a step with `ref:` or a library action). A task's own `retry` applies only when it runs as a top-level job. See [Retry + task actions](/guides/retry/#retry--task-actions).
 
 ### Retry configuration fields
 
