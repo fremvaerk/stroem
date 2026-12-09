@@ -1892,6 +1892,17 @@ async fn cross_workspace_connection_name_renders_the_same_on_the_retry() -> Resu
     }
     assert_eq!(kids[1].input, kids[0].input);
     assert_eq!(again.input, run.input, "the same display input");
+    // The display copy holds the resolved connection (the action is the
+    // caller's own); only the template holds the name. A retry that rendered
+    // the display copy would pass an object across the boundary.
+    assert_eq!(
+        again.input.as_ref().expect("input")["db"]["host"],
+        json!("owner-host")
+    );
+    assert_eq!(
+        again.input_template.as_ref().expect("template")["db"],
+        json!("owner-db")
+    );
     Ok(())
 }
 
