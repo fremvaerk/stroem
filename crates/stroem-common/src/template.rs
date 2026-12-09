@@ -2081,7 +2081,9 @@ mod tests {
 
     /// Task step retry spec § 4.6: a SUCCESSFUL `vals` lookup reports one
     /// unit of progress too (a stub `vals eval` that prints a resolved
-    /// value; no `vals` binary is needed).
+    /// value; no `vals` binary is needed). The stub is `/bin/sh`: unix only,
+    /// like the subprocess tests in `budget.rs`.
+    #[cfg(unix)]
     #[test]
     fn a_successful_vals_lookup_reports_render_progress() {
         set_render_progress_hook(count_progress);
