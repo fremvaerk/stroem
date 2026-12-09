@@ -26,7 +26,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, RwLock};
 use stroem_common::models::job::{JobStatus, SourceType, StepStatus};
 use stroem_common::models::workflow::{TaskDef, WorkspaceConfig};
-use stroem_db::{ClaimIdentity, FailOutcome, JobRepo, JobRow, JobStepRepo};
+use stroem_db::{ClaimIdentity, FailOutcome, JobRepo, JobRow, JobStepRepo, TaskFailure};
 use uuid::Uuid;
 
 /// The settlement module's dependencies: eight of `AppState`'s fields.
@@ -689,6 +689,58 @@ impl Settlement {
     ) -> Result<FailOutcome> {
         self.step_failed(job_id, step_name, error, &[StepStatus::Running], claim)
             .await
+    }
+
+    /// A failure of one attempt of a `type: task` step (task step retry spec
+    /// 2026-12-09 § 4.4): its current child failed, or its step timed out.
+    /// `JobStepRepo::fail_or_retry_task` decides the retry on the locked row
+    /// and applies only to `task.attempt`. Appends the server-log line as
+    /// [`step_failed`](Self::step_failed) does.
+    ///
+    /// - `Failed` → advance the job.
+    /// - `RetryScheduled` → no advance: only the retry loop dispatches the
+    ///   row (`retry_wake`, § 4.6).
+    /// - `NotApplied` (the row is at another attempt or no longer `running`)
+    ///   → advance: the caller's event may still owe the job progress.
+    pub async fn task_step_failed(
+        &self,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+        task: TaskFailure,
+    ) -> Result<FailOutcome> {
+        let outcome = JobStepRepo::fail_or_retry_task(
+            &self.pool,
+            job_id,
+            step_name,
+            error,
+            task,
+            retry::compute_retry_delay,
+        )
+        .await
+        .with_context(|| {
+            format!(
+                "fail_or_retry_task for step '{}' of job {}",
+                step_name, job_id
+            )
+        })?;
+        if let Some(line) = retry::retry_log_line(step_name, &outcome) {
+            self.server_log(job_id, &line).await;
+        }
+        match outcome {
+            FailOutcome::Failed { .. } => self.step_settled(job_id, step_name).await?,
+            FailOutcome::NotApplied => {
+                tracing::info!(
+                    job_id = %job_id,
+                    step = %step_name,
+                    attempt = task.attempt,
+                    "task step failure of an earlier attempt not applied"
+                );
+                self.advance(job_id).await?;
+            }
+            FailOutcome::RetryScheduled { .. } => {}
+        }
+        Ok(outcome)
     }
 
     /// Run the side effects a freshly created job may already owe.

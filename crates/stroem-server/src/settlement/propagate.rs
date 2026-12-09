@@ -4,7 +4,7 @@
 use super::Settlement;
 use anyhow::{Context, Result};
 use stroem_common::models::job::JobStatus;
-use stroem_db::{JobRow, JobStepRepo};
+use stroem_db::{JobRow, JobStepRepo, TaskFailCause, TaskFailure};
 use uuid::Uuid;
 
 impl Settlement {
@@ -172,8 +172,20 @@ impl Settlement {
         } else {
             let err = format!("Child job {} failed", child_job.job_id);
             if guarded {
-                JobStepRepo::mark_failed_if_running(&self.pool, parent_job_id, parent_step, &err)
-                    .await?
+                // The step's retry is decided on its locked row, for the
+                // child's attempt only (spec 2026-12-09 § 4.4, § 4.5);
+                // `task_step_failed` advances the parent as the outcome needs.
+                Box::pin(self.task_step_failed(
+                    parent_job_id,
+                    parent_step,
+                    &err,
+                    TaskFailure {
+                        attempt: child_attempt,
+                        cause: TaskFailCause::ChildFailed,
+                    },
+                ))
+                .await?;
+                return Ok(());
             } else {
                 JobStepRepo::mark_failed(&self.pool, parent_job_id, parent_step, &err).await?;
                 true
