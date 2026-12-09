@@ -1,6 +1,6 @@
 # Retry on `type: task` steps — Design
 
-Revision 9 (2026-12-09). Builds on Phase A (PR #26, branch
+Revision 10 (2026-12-09). Builds on Phase A (PR #26, branch
 `fix/task-step-retry-timeout`), which makes `retry:` have no effect on a
 `type: task` step on every path. This spec makes it work. Branch
 `feat/task-step-retry`, stacked on Phase A while #26 is open.
@@ -46,6 +46,11 @@ leader warning skips rows of this release (§ 5).
 Revision 9 answers the eighth: a Phase 4.7 wake stops creating retry children
 at the sweep's deadline (§ 4.6); `for_each` instances follow their
 placeholder's activation (§ 4.10).
+Revision 10 answers the ninth (every finding was about retry work on the
+recovery leader) with the user's choice of 2026-12-09: recovery Phase 4.7
+and its deadline are replaced by a separate leader-gated retry loop, the
+only creator of retry children, so recovery never does retry work (§ 4.6).
+The user accepted every recommendation of § 3.
 
 ## 1. Problem
 
@@ -132,7 +137,9 @@ Non-goals:
 
 ## 3. Decisions for the user
 
-Proposed; none is decided yet. Each has a recommendation.
+Decided (user, 2026-12-09): every recommendation below is accepted. For D6
+the user chose a separate retry loop over a recovery phase (§ 4.6); the cost
+of D6 is unchanged.
 
 | # | Question | Recommendation | Alternatives |
 |---|---|---|---|
@@ -141,7 +148,7 @@ Proposed; none is decided yet. Each has a recommendation.
 | D3 | Hooks of a failed child | Each child is a whole job: its task-level `on_error` fires once per failed attempt (workspace-level hooks never fire for a child job, `fire_hooks`). The parent's hooks fire only when the parent job ends. | Suppress the child's `on_error` when its failure scheduled a retry. `propagate` runs before the child's hooks in the same terminal handling (`settlement/mod.rs:429-513`), so it can return the outcome. |
 | D4 | The child task's own task-level `retry:` | Unchanged: a child job never retries at task level (`terminal::plan` gates on top-level). | Use it as the step's default when neither the step nor the action has `retry:`. |
 | D5 | Overlap after a timeout | Accept it and document it. Phase 2.1 asks for the earlier child's cancel in the same sweep (or a later one under backlog, § 4.7), and its running worker steps stop only at the worker's next cancellation poll, so the next attempt can start before they stop. A longer `delay:` makes the overlap less likely. | Dispatch the next attempt only when earlier children have no `running` step. An interrupted cancel leaves such a step `running` (TODO.md, "Cancellation is not durable"), so this can block the step until its timeout. |
-| D6 | Wake-up when `retry_at` is due | The leader's recovery Phase 4.7 only (§ 4.6). Cost: a retry starts at the first sweep after `retry_at`, so up to `sweep_interval_secs` (60 s by default) later than `delay` says, or later under a backlog (§ 4.7, bounds). | An in-process timer as a fast path. It would need: one wake per job at a time (1 000 `for_each` instances due together must not cause 1 000 full `advance` calls), a rule for a wake that could not dispatch, and a fix of the races of concurrent `advance` calls that it makes more frequent (§ 5.1: a cancel in progress, `on_suspended`). |
+| D6 | Wake-up when `retry_at` is due | A leader-gated retry loop at the recovery sweep interval, the only creator of retry children (§ 4.6). Cost: a retry starts at the first sweep after `retry_at`, so up to `sweep_interval_secs` (60 s by default) later than `delay` says, or later under a backlog (§ 4.7, bounds). | An in-process timer as a fast path. It would need: one wake per job at a time (1 000 `for_each` instances due together must not cause 1 000 full `advance` calls), a rule for a wake that could not dispatch, and a fix of the races of concurrent `advance` calls that it makes more frequent (§ 5.1: a cancel in progress, `on_suspended`). |
 | D7 | UI | Show "attempt N" on each child job link when a step has more than one child. The attempt counter and the Retry History panel already work for rows with a budget. | No UI change. |
 | D8 | Release | Release Phase A first (it fixes a bug and is MERGE-READY), and this feature in a later release. | Release both together. |
 | D9 | An out-of-range `retry:` on a `type: task` action (action-level `retry:` is never range-checked, TODO.md) | `build_step` clamps a task row's budget to the validated range: at most 10 executions, `delay` at most 1 h. Worker rows are unchanged. | Reject it in validation (an error): a workspace that loads today may then fail to load. |
@@ -192,7 +199,8 @@ The pass reads the rows and the database time once. For each `ready` task
 row it skips a row with `retry_at` after that time and a `for_each`
 placeholder row (`for_each_expr IS NOT NULL`: cascade moves a placeholder from
 `pending` to `running` when it expands it, so only the timeout bug before
-Phase A could leave one `ready`; it must never get a child), and keeps the
+Phase A could leave one `ready`; it must never get a child) and, outside the
+retry loop's scope, a row at `retry_attempt > 0` (§ 4.6). It keeps the
 `retry_attempt` it read (the **observed attempt**).
 
 **Before the claim** (unchanged order: depth, pins, render), every write
@@ -338,29 +346,44 @@ failure is only in `error_message`.
   (terminal handling, propagation to its own parent), a child can settle at
   creation, and a permanent pin error settles the job `failed` and continues
   to its terminal handling. A transient pin error leaves the row due.
-- **Recovery Phase 4.7 (leader) is the only wake-up (D6).** It calls
-  `advance` once per sweep for every `pending`/`running` job that has a
-  `ready`, non-deferred `type: task` row with `retry_at <= NOW()`; that one
-  `advance` dispatches every due row of the job. Bounded and resumable like
-  Phase 4.6 (`StalledSweepBounds`, a cursor, one beat per job; a failed
-  listing is logged and the sweep goes on). A wake that could not dispatch
-  (a transient pin error) leaves the row due for the next sweep.
-- **Bounded inside one job.** Phase 4.7's `advance` carries the sweep's
-  deadline (the end of its `StalledSweepBounds` budget). The task dispatch
-  pass then starts no new child of a row at `retry_attempt > 0` after that
-  deadline, and beats once per child it creates; the other due rows stay
-  `ready` and due, and the next sweep (or an event of the job) dispatches
-  them. A `for_each` with thousands of retries due together therefore cannot
-  hold the recovery leader past one budget, and recovery's timeout phases run
-  at the next sweep. An `advance` from an event carries no deadline, as
-  today (a first dispatch of a large loop is unchanged).
+- **The retry loop is the only wake-up (D6).** A new leader-gated background
+  loop, `retry_wake` (beside the scheduler, recovery and event sources; it
+  starts and stops with leadership like recovery). Every
+  `recovery.sweep_interval_secs` it lists the `pending`/`running` jobs that
+  have a **due retry row**: `ready`, `action_type = 'task'`, `for_each_expr
+  IS NULL`, `retry_attempt > 0`, `retry_at IS NULL OR retry_at <= NOW()`
+  (the claim's predicate, § 4.2). It calls `advance` for each job in turn;
+  one `advance` dispatches every due row of the job. It runs whatever the
+  switch is: a row created while the switch was on, or a legacy row, still
+  needs it.
+- **Only the retry loop creates retry children.** The loop runs each
+  `advance` inside a retry-wake scope (a tokio task-local that carries its
+  heartbeat). The task dispatch pass creates a child for a row at
+  `retry_attempt > 0` only inside that scope; every other `advance` (worker
+  and child events, recovery phases, the propagation of a Phase 2.1 cancel)
+  leaves the row `ready`. Recovery therefore never does retry work, and a
+  large retry batch delays only other retries, never recovery's timeouts.
+  Work spawned on another tokio task leaves the scope: there a due row waits
+  for the next tick (fail-safe).
+- **Bounds and fairness.** At most 50 jobs per tick (`StalledSweepBounds`
+  count), with a cursor that moves past each job whatever its result, so a
+  job whose wake fails (a transient pin error leaves its row due) does not
+  hold the head of the list. There is no time limit inside one job: its
+  whole batch is dispatched (a first dispatch of a large loop is not bounded
+  either). A failed listing is logged and the next tick retries it.
+- **Health** (AGENTS.md, Operations tripwire). An `AliveGuard`, a beat per
+  tick and per job, and a row `retry_wake` in `health::background_report`
+  with recovery's stall threshold (`max(1800 s, 5 × sweep_interval_secs)`).
+  Inside the scope, the task dispatch pass also beats once per child it
+  creates, at any depth (a retry child whose initialisation creates 10 000
+  grandchildren beats 10 000 times), so a long batch is progress, not a
+  stall. A single child creation is bounded by the pin load budget.
 - `RetryScheduled` for a `type: task` row does not advance the job (as for
-  a worker row): the row waits for Phase 4.7, or for an event of the job
-  after `retry_at`.
+  a worker row): the row waits for the retry loop.
 - Safe to repeat: `advance` is idempotent, and the claim lets one dispatcher
-  win. Phase 4.7 is the same kind of `advance` caller as Phases 4.5 and 4.6:
-  leader-only and sequential. The races of `advance` with a concurrent event
-  of the same job are § 5.1.
+  win. The retry loop is one more leader-only, sequential `advance` caller,
+  like recovery's phases; the races of `advance` with a concurrent event of
+  the same job are § 5.1.
 - The listing reads `ready` rows, which are few. The implementation checks its
   plan; a new index, if one is needed, goes in its own migration (AGENTS.md,
   Database tripwire).
@@ -386,9 +409,10 @@ failure is only in `error_message`.
     the timeout fails its step; with retry the step is `ready` or runs a
     later attempt instead.
   - The terminal-handling claim still decides between concurrent callers.
-- **Bounds:** Phase 2.1 and Phase 4.7 do at most 50 jobs per sweep and start
-  no new work after 60 s. Under a backlog, a cancel or a wake-up waits for a
-  later sweep; there is no one-sweep bound.
+- **Bounds:** Phase 2.1 does at most 50 jobs per sweep and starts no new
+  work after 60 s; the retry loop does at most 50 jobs per tick (§ 4.6).
+  Under a backlog, a cancel or a wake-up waits for a later sweep or tick;
+  there is no one-sweep bound.
 - CONTEXT.md renames "Orphaned task child" to "Stale task child" with the new
   definition, and adds "Current child".
 
@@ -411,7 +435,7 @@ failure is only in `error_message`.
 - **`continue_on_failure`:** applies after the last attempt, as for a worker
   step.
 - **Cancel of the parent while a row waits:** `cancel_pending_steps` cancels
-  the `ready` row; Phase 4.7 no longer lists the job.
+  the `ready` row; the retry loop no longer lists the job.
 - **Parent job `timeout:`:** retries do not extend it; Phase 3 cancels the
   parent and its children.
 - **Step `timeout:`:** per attempt (the claim sets `started_at`). This
@@ -530,8 +554,8 @@ reachable once per attempt.
   and both fire its hooks; an `advance` that runs between a cancel's job write
   and its step writes can run the job's terminal handling (hooks, log
   archive) before the cancel's log line. This exists today for any two
-  concurrent events of a job; Phase 4.7 is one more leader-only caller, as
-  Phases 4.5 and 4.6 are. A slow approval render failure and the approval
+  concurrent events of a job; the retry loop is one more leader-only,
+  sequential caller, as recovery's phases are. A slow approval render failure and the approval
   message write are not guarded on the step's status.
 - **A child that settles at creation after its step left `running`** (the
   existing TODO.md entry): with retry, a timeout during the child's
@@ -565,8 +589,10 @@ stroem-db:
    of a `running` step (stamped, or unstamped at attempt 0); not a handled
    child; not a stale child (`cancelled` or not) under a `running`
    replacement.
-8. The Phase 4.7 listing: a due row is listed; a row not yet due, a deferred
-   row, a row of a terminal job are not; the cursor reaches a second page.
+8. The retry loop listing: a due row is listed (also with `retry_at` NULL);
+   a row not yet due, a row at attempt 0, a deferred row, a `for_each`
+   placeholder, a row of a terminal job are not; the cursor reaches a second
+   page.
 9. `fail_or_retry` writes `retry_at` from `clock_timestamp()` after a held
    lock is released.
 10. `create_retry_job`'s update keeps a later step deadline.
@@ -594,16 +620,24 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
 17. A stale child that completes after the next attempt started does not
     settle the step; the current child's result does.
 18. Delay: a sibling step that settles before `retry_at` does not dispatch the
-    waiting row; Phase 4.7 dispatches it after `retry_at` (moved into the past
-    by SQL), once per job however many rows are due. Through Phase 4.7: a
-    retry child that settles at creation (every step skipped) settles the
-    step; a render failure during the wake promotes an approval successor and
-    suspends it, and, as the last step of a nested job, settles that job and
-    propagates to its parent; a permanent pin error during the backoff
-    settles the job and propagates; a transient one leaves the row due for
-    the next sweep. A Phase 4.7 wake that reaches the sweep's deadline leaves
-    the remaining due rows `ready`, and another job's step timeout is
-    enforced at the next sweep.
+    waiting row; the retry loop dispatches it after `retry_at` (moved into
+    the past by SQL), with one `advance` per job however many rows are due.
+    Through the retry loop: a retry child that settles at creation (every
+    step skipped) settles the step; a render failure during the wake promotes
+    an approval successor and suspends it, and, as the last step of a nested
+    job, settles that job and propagates to its parent; a permanent pin error
+    during the backoff settles the job and propagates; a transient one leaves
+    the row due for the next tick, and the cursor moves on to a second due
+    job in the same tick.
+18a. Only the retry loop creates retry children: with a due row, an
+    `advance` from a sibling's completion, from recovery Phases 4.5/4.6, and
+    from the propagation of a Phase 2.1 cancel leaves the row `ready` (no
+    child); the retry loop then dispatches it. A due row of a nested job
+    reached by propagation inside the retry-wake scope is dispatched.
+18b. Health: `background_report` has a `retry_wake` row; `unfit_loop` names
+    it when it is stalled or stopped after it started; inside the scope, a
+    retry child whose initialisation creates grandchildren beats once per
+    child created (the beat age stays low during a long initialisation).
 19. The user cancels the current child and its worker holds the
     acknowledgement past the step timeout: the timeout fails the step
     ("Step timed out", no retry), no second child is created, and the child's
@@ -658,13 +692,15 @@ Other crates and the UI:
 
 - `guides/retry.md`: retry on `type: task` steps (the switch, which failures,
   a new child per attempt, overlap after a timeout, child hooks, file
-  selection, a task action used as a hook, wake-up timing); remove "has no
-  effect".
+  selection, a task action used as a hook, wake-up timing: up to one sweep
+  interval after `delay`); remove "has no effect".
 - `reference/workflow-yaml.md`, `guides/action-types.md`, `guides/loops.md`:
   remove "has no effect" and the validation warning.
 - Server configuration reference: `task_step_retry`, and the rollback
   procedure.
-- `operations/recovery.md`: Phase 2.1 (stale children), Phase 4.7.
+- `operations/recovery.md`: Phase 2.1 (stale children); the retry loop.
+- The health docs (`/livez`, `/healthz` background loops): the `retry_wake`
+  row; `operations.md` § Health Check.
 - `docs/internal/architecture/job-lifecycle.md` § Retry Mechanism and § Task
   Actions; `operations.md` (phase list); `CONTEXT.md` ("Stale task child",
   "Current child", "Eligible task row").
