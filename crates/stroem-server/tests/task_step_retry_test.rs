@@ -1,19 +1,25 @@
-//! `retry:` on a `type: task` step has no effect on any failure path
-//! (`docs/internal/architecture/job-lifecycle.md` § Retry Mechanism, § Task
-//! Actions): a timeout fails the step and cancels its live child, a child
-//! result never overwrites a step that is no longer `running`, and the
-//! task-level retry of a top-level parent still fires when a child fails.
+//! `retry:` on a `type: task` step (spec
+//! `docs/superpowers/specs/2026-12-09-task-step-retry-design.md`). With the
+//! server switch `task_step_retry` off, a task row is as in Phase A: no
+//! failure path retries it, a timeout fails the step and cancels its live
+//! child, and a child result never overwrites a step that is no longer
+//! `running`. With the switch on, a child failure or a timeout retries the
+//! step with a new child, and every write checks the attempt. Until the
+//! retry loop exists, `wake_retries` stands in for one of its ticks.
 
 use crate::common::pinned::{
-    claim_once, execute_task, job_log_text, register_worker, worker_req, FIXTURE_WORKER_TOKEN,
+    claim_once, execute_task, job_log_text, pinned_workspace_fixture, register_worker, worker_req,
+    PinnedFixture, PinnedFixtureOpts, ETL_MAIN, ETL_RELEASE, FIXTURE_WORKER_TOKEN,
 };
 use anyhow::Result;
 use http::StatusCode;
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::collections::HashMap;
+use std::sync::Arc;
 use stroem_common::models::workflow::WorkspaceConfig;
 use stroem_db::{JobRepo, JobRow, JobStepRepo, JobStepRow};
+use stroem_server::blob_storage::{BlobArchive, LocalBlobArchive};
 use stroem_server::config::{
     DbConfig, LogStorageConfig, RecoveryConfig, RetentionConfig, ServerConfig, WorkspaceSourceDef,
 };
@@ -66,6 +72,13 @@ actions:
   run-failing-child-hooked:
     type: task
     task: failing-child-hooked
+  run-files-child:
+    type: task
+    task: files-child
+  # A cross-workspace task with a connection-typed input.
+  call-deploy:
+    type: task
+    task: owner.deploy
   # A hook action no `script` worker claims.
   note:
     type: docker
@@ -204,6 +217,77 @@ tasks:
       work:
         action: work
 
+  files-child:
+    input:
+      data_file:
+        type: file
+    flow:
+      work:
+        action: work
+
+  # T26: a file input passed on to the child.
+  file-retry:
+    input:
+      data_file:
+        type: file
+    flow:
+      run:
+        action: run-files-child
+        input:
+          data_file: "{{ input.data_file }}"
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # T18c: a task-level retry (long delay) of a job whose `type: task`
+  # step waits for a worker step.
+  gated-task-retry:
+    retry:
+      max_attempts: 2
+      delay: 1h
+    flow:
+      first:
+        action: work
+      second:
+        action: run-child
+        depends_on: [first]
+
+  # T23: a task step promoted after a worker step.
+  after-work:
+    flow:
+      first:
+        action: work
+      second:
+        action: run-child
+        depends_on: [first]
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # T23: a connection NAME crosses into the owner workspace on every attempt.
+  xws-conn-retry:
+    flow:
+      run:
+        action: call-deploy
+        input:
+          db: owner-db
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # T28: a task loop behind a worker step.
+  gated-loop:
+    flow:
+      first:
+        action: work
+      fan:
+        action: run-child
+        depends_on: [first]
+        for_each: [1]
+        retry:
+          max_attempts: 3
+          delay: 1s
+
   # T14/T29: every attempt fails; the parent and each child have on_error.
   retry-two-fails:
     on_error:
@@ -259,6 +343,32 @@ tasks:
           delay: 1s
 "#;
 
+/// Workspace `owner`: a task with a connection-typed input, and a shared
+/// connection that the `default` workspace passes by name.
+const OWNER_WORKSPACE: &str = r#"
+connection_types:
+  pg:
+    host:
+      type: string
+connections:
+  owner-db:
+    type: pg
+    shared: true
+    host: owner-host
+actions:
+  go:
+    type: script
+    script: "echo go"
+tasks:
+  deploy:
+    input:
+      db:
+        type: pg
+    flow:
+      go:
+        action: go
+"#;
+
 struct App {
     state: AppState,
     router: axum::Router,
@@ -273,28 +383,43 @@ async fn app() -> Result<App> {
 /// The test app with the `task_step_retry` switch set.
 async fn app_with(task_step_retry: bool) -> Result<App> {
     let test_db = stroem_test_support::test_db().await;
-    let pool = test_db.pool.clone();
+    app_on(test_db.pool.clone(), test_db.url, task_step_retry).await
+}
+
+/// A replica on an existing database, with the `task_step_retry` switch set.
+async fn app_on(pool: PgPool, db_url: String, task_step_retry: bool) -> Result<App> {
     let tmp = TempDir::new()?;
     let log_dir = tmp.path().join("logs");
     std::fs::create_dir_all(&log_dir)?;
     let config = ServerConfig {
         listen: "127.0.0.1:0".to_string(),
-        db: DbConfig { url: test_db.url },
+        db: DbConfig { url: db_url },
         log_storage: LogStorageConfig {
             local_dir: log_dir.to_string_lossy().to_string(),
             s3: None,
             archive: None,
             read: Default::default(),
         },
-        workspaces: HashMap::from([(
-            "default".to_string(),
-            WorkspaceSourceDef::Folder {
-                triggers: true,
-                display_name: None,
-                description: None,
-                path: tmp.path().to_string_lossy().to_string(),
-            },
-        )]),
+        workspaces: HashMap::from([
+            (
+                "default".to_string(),
+                WorkspaceSourceDef::Folder {
+                    triggers: true,
+                    display_name: None,
+                    description: None,
+                    path: tmp.path().to_string_lossy().to_string(),
+                },
+            ),
+            (
+                "owner".to_string(),
+                WorkspaceSourceDef::Folder {
+                    triggers: true,
+                    display_name: None,
+                    description: None,
+                    path: tmp.path().to_string_lossy().to_string(),
+                },
+            ),
+        ]),
         libraries: HashMap::new(),
         git_auth: HashMap::new(),
         worker_token: FIXTURE_WORKER_TOKEN.to_string(),
@@ -321,9 +446,15 @@ async fn app_with(task_step_retry: bool) -> Result<App> {
         pin_store: None,
     };
     let ws: WorkspaceConfig = serde_yaml::from_str(WORKSPACE)?;
-    let mgr = WorkspaceManager::from_config("default", ws);
+    let owner: WorkspaceConfig = serde_yaml::from_str(OWNER_WORKSPACE)?;
+    let mgr = WorkspaceManager::from_configs(vec![
+        ("default".to_string(), ws, None),
+        ("owner".to_string(), owner, None),
+    ]);
     let log_storage = LogStorage::new(&config.log_storage.local_dir);
-    let state = AppState::new(pool.clone(), mgr, config, log_storage, HashMap::new(), None);
+    let inputs: Arc<dyn BlobArchive> = Arc::new(LocalBlobArchive::new(tmp.path().join("inputs")));
+    let state = AppState::new(pool.clone(), mgr, config, log_storage, HashMap::new(), None)
+        .with_input_blob(Some(inputs));
     let router = build_router(state.clone(), CancellationToken::new());
     Ok(App {
         state,
@@ -373,11 +504,22 @@ async fn backdate_start(pool: &PgPool, job_id: Uuid, name: &str) -> Result<()> {
 
 /// Claim the one ready step on `worker` and report `result` for it.
 async fn claim_and_report(app: &App, worker: &str, job_id: Uuid, name: &str, result: Value) {
-    let claimed = claim_once(&app.router, worker).await;
+    claim_and_report_on(&app.router, worker, job_id, name, result).await
+}
+
+/// [`claim_and_report`] through any replica's router.
+async fn claim_and_report_on(
+    router: &axum::Router,
+    worker: &str,
+    job_id: Uuid,
+    name: &str,
+    result: Value,
+) {
+    let claimed = claim_once(router, worker).await;
     assert_eq!(claimed["job_id"], json!(job_id.to_string()), "{claimed}");
     assert_eq!(claimed["step_name"], json!(name), "{claimed}");
     let (st, body) = worker_req(
-        &app.router,
+        router,
         "POST",
         &format!("/worker/jobs/{job_id}/steps/{name}/complete"),
         Some(result),
@@ -1154,14 +1296,31 @@ async fn ready_for_each_placeholder_gets_no_child() -> Result<()> {
 /// `job_id` is made due, and the job is advanced inside the retry loop's
 /// scope.
 async fn wake_retries(app: &App, job_id: Uuid) -> Result<()> {
+    wake_retries_on(&app.pool, &app.state, job_id).await
+}
+
+/// [`wake_retries`] on any replica.
+async fn wake_retries_on(pool: &PgPool, state: &AppState, job_id: Uuid) -> Result<()> {
     sqlx::query(
         "UPDATE job_step SET retry_at = NOW() - INTERVAL '1 hour' \
          WHERE job_id = $1 AND status = 'ready' AND retry_attempt > 0",
     )
     .bind(job_id)
-    .execute(&app.pool)
+    .execute(pool)
     .await?;
-    advance_in_retry_scope(app, job_id).await
+    let hb = std::sync::Arc::new(stroem_server::state::Heartbeat::default());
+    stroem_server::retry_wake::scope(hb, state.settlement().advance(job_id)).await
+}
+
+/// Fail the child's `step` and settle the child (its result propagates).
+async fn fail_child(app: &App, child: Uuid, step: &str) -> Result<()> {
+    fail_child_on(&app.pool, &app.state, child, step).await
+}
+
+/// [`fail_child`] on any replica.
+async fn fail_child_on(pool: &PgPool, state: &AppState, child: Uuid, step: &str) -> Result<()> {
+    JobStepRepo::mark_failed(pool, child, step, "boom").await?;
+    state.settlement().advance(child).await
 }
 
 /// Hook jobs whose `source_job_id` is `job_id`.
@@ -1634,5 +1793,453 @@ async fn legacy_row_with_only_unstamped_children_fails_at_its_timeout() -> Resul
     assert_eq!(run.status, "failed");
     assert!(run.error_message.unwrap_or_default().contains("timed out"));
     assert_eq!(children(&app.pool, parent).await?.len(), 2);
+    Ok(())
+}
+
+// ── Task step retry: interactions (spec § 4.9, § 4.10) ─────────────────────
+
+/// T18c: attempt 0 ignores `retry_at`, in the round-10 order (spec § 4.2,
+/// due rule). In a task-level retry job, a cascade promotes the `type: task`
+/// row to `ready` after the job's creation; then `create_retry_job`'s delay
+/// update reaches it; the row is at attempt 0 with a future `retry_at`; the
+/// next ordinary `advance` creates its child and the claim accepts it.
+async fn promoted_task_row_ignores_the_retry_jobs_delay(task_step_retry: bool) -> Result<()> {
+    let app = app_with(task_step_retry).await?;
+    let worker = register_worker(&app.router, &["script"]).await;
+    let first = execute(&app, "gated-task-retry").await?;
+    claim_and_report(&app, &worker, first, "first", failed_run()).await;
+    let failed = job(&app.pool, first).await?;
+    assert_eq!(failed.status, "failed");
+    let retry_job = failed.retry_job_id.expect("a task-level retry job");
+    assert_eq!(
+        step(&app.pool, retry_job, "second").await?.status,
+        "pending"
+    );
+
+    // An advance of the retry job: its cascade has run, its dispatch not yet.
+    JobStepRepo::mark_completed(&app.pool, retry_job, "first", None).await?;
+    let cfg = app
+        .state
+        .workspaces
+        .get_config("default")
+        .await
+        .expect("ws");
+    let task = cfg.tasks.get("gated-task-retry").expect("task").clone();
+    stroem_server::cascade::execute(
+        &app.pool,
+        retry_job,
+        &task,
+        Some(&cfg),
+        &stroem_server::render_context::Snapshots::default(),
+    )
+    .await?;
+    assert_eq!(step(&app.pool, retry_job, "second").await?.status, "ready");
+    // `create_retry_job`'s delay update.
+    assert_eq!(
+        JobStepRepo::delay_ready_steps(&app.pool, retry_job, 3600).await?,
+        1
+    );
+    let second = step(&app.pool, retry_job, "second").await?;
+    assert_eq!((second.status.as_str(), second.retry_attempt), ("ready", 0));
+    let now = JobStepRepo::db_clock(&app.pool).await?;
+    assert!(second.retry_at.expect("delayed") > now, "a future retry_at");
+
+    app.state.settlement().advance(retry_job).await?;
+    let second = step(&app.pool, retry_job, "second").await?;
+    assert_eq!(second.status, "running", "{:?}", second.error_message);
+    let kids = children(&app.pool, retry_job).await?;
+    assert_eq!(kids.len(), 1, "the ordinary advance created the child");
+    assert_eq!(kids[0].parent_step_attempt, Some(0));
+    Ok(())
+}
+
+#[tokio::test]
+async fn promoted_task_row_ignores_the_retry_jobs_delay_switch_on() -> Result<()> {
+    promoted_task_row_ignores_the_retry_jobs_delay(true).await
+}
+
+#[tokio::test]
+async fn promoted_task_row_ignores_the_retry_jobs_delay_switch_off() -> Result<()> {
+    promoted_task_row_ignores_the_retry_jobs_delay(false).await
+}
+
+/// T23 (cross-workspace connection): the step passes a connection NAME into
+/// another workspace's connection-typed input. The retry renders the stored
+/// template, so attempt 2 passes the name again, and both children get the
+/// owner's shared connection.
+#[tokio::test]
+async fn cross_workspace_connection_name_renders_the_same_on_the_retry() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "xws-conn-retry").await?;
+    let run = step(&app.pool, parent, "run").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 1, "{:?}", run.error_message);
+    fail_child(&app, kids[0].job_id, "go").await?;
+    let retry = step(&app.pool, parent, "run").await?;
+    assert_eq!((retry.status.as_str(), retry.retry_attempt), ("ready", 1));
+
+    wake_retries(&app, parent).await?;
+    let again = step(&app.pool, parent, "run").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "{:?}", again.error_message);
+    assert_eq!(again.status, "running");
+    for kid in &kids {
+        assert_eq!(kid.workspace, "owner");
+        assert_eq!(
+            kid.input.as_ref().expect("input")["db"]["host"],
+            json!("owner-host")
+        );
+    }
+    assert_eq!(kids[1].input, kids[0].input);
+    assert_eq!(again.input, run.input, "the same display input");
+    Ok(())
+}
+
+/// T23 (flow edit): the rows keep what the job was created with. An edit of
+/// the live flow (the step input) and of the `type: task` action (its task)
+/// after creation changes neither attempt.
+#[tokio::test]
+async fn flow_edit_after_creation_changes_no_attempt() -> Result<()> {
+    let app = app_with(true).await?;
+    let worker = register_worker(&app.router, &["script"]).await;
+    let parent = execute(&app, "after-work").await?;
+
+    let action = (
+        "  run-child:\n    type: task\n    task: child\n",
+        "  run-child:\n    type: task\n    task: failing-child\n",
+    );
+    let flow = (
+        "      second:\n        action: run-child\n        depends_on: [first]\n        retry:\n",
+        "      second:\n        action: run-child\n        depends_on: [first]\n        input:\n          x: edited\n        retry:\n",
+    );
+    let mut edited = WORKSPACE.to_string();
+    for (from, to) in [action, flow] {
+        assert_eq!(edited.matches(from).count(), 1, "{from}");
+        edited = edited.replacen(from, to, 1);
+    }
+    app.state
+        .workspaces
+        .replace_config_for_test("default", serde_yaml::from_str(&edited)?)
+        .await;
+
+    claim_and_report(&app, &worker, parent, "first", json!({"exit_code": 0})).await;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 1);
+    fail_child(&app, kids[0].job_id, "work").await?;
+    wake_retries(&app, parent).await?;
+
+    let second = step(&app.pool, parent, "second").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "{:?}", second.error_message);
+    for kid in &kids {
+        assert_eq!(kid.task_name, "child");
+        assert!(
+            kid.input.as_ref().and_then(|i| i.get("x")).is_none(),
+            "{:?}",
+            kid.input
+        );
+    }
+    assert!(second
+        .input_template
+        .as_ref()
+        .and_then(|t| t.get("x"))
+        .is_none());
+    Ok(())
+}
+
+/// T26: a `type: file` input reaches the retry child.
+#[tokio::test]
+async fn file_input_reaches_the_retry_child() -> Result<()> {
+    let app = app_with(true).await?;
+    let body: futures_core::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>> = Box::pin(
+        futures_util::stream::iter(vec![Ok(bytes::Bytes::from_static(b"a,b\n"))]),
+    );
+    let file_id = stroem_server::input_files::upload::store_upload(
+        &app.state,
+        stroem_server::input_files::upload::UploadTarget {
+            workspace: "default",
+            task_name: "file-retry",
+            original_name: "data.csv",
+            content_type: "text/csv",
+            user_id: None,
+            origin: "api",
+        },
+        body,
+        None,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .file_id;
+    let (st, resp) = execute_task(
+        &app.router,
+        "default",
+        "file-retry",
+        json!({ "data_file": file_id }),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let parent: Uuid = resp["job_id"].as_str().expect("job_id").parse()?;
+    let attached = |job_id: Uuid| {
+        let pool = app.pool.clone();
+        async move {
+            stroem_db::JobInputFileRepo::get_for_field(&pool, job_id, "data_file")
+                .await
+                .unwrap()
+                .map(|r| r.file_id)
+        }
+    };
+
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 1);
+    assert_eq!(
+        attached(kids[0].job_id).await.as_deref(),
+        Some(file_id.as_str())
+    );
+    fail_child(&app, kids[0].job_id, "work").await?;
+    wake_retries(&app, parent).await?;
+    let run = step(&app.pool, parent, "run").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "{:?}", run.error_message);
+    assert_eq!(
+        attached(kids[1].job_id).await.as_deref(),
+        Some(file_id.as_str())
+    );
+    Ok(())
+}
+
+/// T28 (switch off): a new task row gets no budget and no template, and a
+/// child failure fails it (Phase A).
+#[tokio::test]
+async fn switch_off_writes_no_budget_or_template() -> Result<()> {
+    let app = app_with(false).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!(run.max_retries, None);
+    assert_eq!(run.input_template, None);
+    let child = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, child, "work").await?;
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!((run.status.as_str(), run.retry_attempt), ("failed", 0));
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    Ok(())
+}
+
+/// T28 (placeholder): a `for_each` placeholder created with the switch on
+/// decides for its instances. A replica with the switch off expands it, and
+/// its instance still retries.
+#[tokio::test]
+async fn loop_created_with_the_switch_on_retries_after_it_went_off() -> Result<()> {
+    let db = stroem_test_support::test_db().await;
+    let on = app_on(db.pool.clone(), db.url.clone(), true).await?;
+    let off = app_on(db.pool.clone(), db.url, false).await?;
+    let parent = execute(&on, "gated-loop").await?;
+    assert!(step(&on.pool, parent, "fan")
+        .await?
+        .input_template
+        .is_some());
+
+    let worker = register_worker(&off.router, &["script"]).await;
+    claim_and_report(&off, &worker, parent, "first", json!({"exit_code": 0})).await;
+    let inst = step(&off.pool, parent, "fan[0]").await?;
+    assert_eq!(inst.status, "running", "{:?}", inst.error_message);
+    assert_eq!(inst.max_retries, Some(2));
+    assert!(inst.input_template.is_some());
+    let child = children(&off.pool, parent).await?[0].job_id;
+    fail_child(&off, child, "work").await?;
+    let inst = step(&off.pool, parent, "fan[0]").await?;
+    assert_eq!((inst.status.as_str(), inst.retry_attempt), ("ready", 1));
+
+    wake_retries(&off, parent).await?;
+    let kids = children(&off.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    assert_eq!(kids[1].parent_step_attempt, Some(1));
+    assert_eq!(kids[1].parent_step_name.as_deref(), Some("fan[0]"));
+    Ok(())
+}
+
+// ── Pinned task steps (T25) ────────────────────────────────────────────────
+
+/// `etl` main for T25: a `type: task` action whose templated ref reads the
+/// step input, a `nightly` of its own (release/2.3 has another), and the
+/// retry flows.
+const TR_MAIN_ACTIONS: &str = "\nactions:\n  call-nightly-at:\n    type: task\n    task: nightly\n    ref: \"{{ input.branch }}\"\n";
+
+/// Appended to `ETL_MAIN`'s `tasks:` section (its last key).
+const TR_MAIN_TASKS: &str = r#"
+  nightly:
+    flow:
+      a:
+        action: hello
+  retry-pinned:
+    flow:
+      call:
+        action: call-nightly
+        retry:
+          max_attempts: 3
+          delay: 1s
+  retry-deferred-later:
+    flow:
+      first:
+        action: hello
+      call:
+        action: call-local
+        ref: "{{ 'release/' ~ '2.3' }}"
+        depends_on: [first]
+        retry:
+          max_attempts: 3
+          delay: 1s
+  retry-empty-ref:
+    flow:
+      call:
+        action: call-nightly-at
+        input:
+          branch: ""
+        retry:
+          max_attempts: 3
+          delay: 1s
+"#;
+
+async fn tr_fixture(task_step_retry: bool) -> Result<PinnedFixture> {
+    assert_eq!(ETL_MAIN.matches("\nactions:\n").count(), 1);
+    pinned_workspace_fixture(PinnedFixtureOpts {
+        etl_main: Some(format!(
+            "{}{TR_MAIN_TASKS}",
+            ETL_MAIN.replacen("\nactions:\n", TR_MAIN_ACTIONS, 1)
+        )),
+        task_step_retry,
+        ..Default::default()
+    })
+    .await
+}
+
+async fn execute_etl(router: &axum::Router, task: &str) -> Result<Uuid> {
+    let (st, body) = execute_task(router, "etl", task, json!({}), None).await;
+    assert_eq!(st, StatusCode::OK, "execute {task}: {body}");
+    Ok(body["job_id"].as_str().expect("job_id").parse()?)
+}
+
+/// T25 (static pin): the second child runs the same commit as the first,
+/// although the branch has moved on since.
+#[tokio::test]
+async fn pinned_task_step_retries_at_the_same_revision() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let parent = execute_etl(&fx.router, "retry-pinned").await?;
+    let kids = children(&fx.pool, parent).await?;
+    assert_eq!(
+        kids.len(),
+        1,
+        "{:?}",
+        step(&fx.pool, parent, "call").await?.error_message
+    );
+    let release = fx.commits.etl_release.as_str();
+    assert_eq!(kids[0].revision.as_deref(), Some(release));
+
+    let moved = fx.etl.commit(
+        "release/2.3",
+        "release/2.3",
+        &[("workflow.yaml", &ETL_RELEASE.replace("echo v1", "echo v2"))],
+    );
+    assert_ne!(moved, release);
+    fail_child_on(&fx.pool, &fx.state, kids[0].job_id, "a").await?;
+    let call = step(&fx.pool, parent, "call").await?;
+    assert_eq!(
+        (call.status.as_str(), call.retry_attempt),
+        ("ready", 1),
+        "{:?}",
+        call.error_message
+    );
+
+    wake_retries_on(&fx.pool, &fx.state, parent).await?;
+    let call = step(&fx.pool, parent, "call").await?;
+    let kids = children(&fx.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "{:?}", call.error_message);
+    assert_eq!(kids[1].parent_step_attempt, Some(1));
+    assert_eq!(kids[1].git_ref.as_deref(), Some("release/2.3"));
+    assert_eq!(kids[1].revision.as_deref(), Some(release));
+    assert_eq!(call.task_revision.as_deref(), Some(release));
+    Ok(())
+}
+
+/// T25 (templated ref): the switch at the row's creation decides, not the
+/// switch at its resolve. A deferred row created with the switch off and
+/// resolved by a replica with it on does not retry; the same row created
+/// with the switch on does.
+#[tokio::test]
+async fn templated_ref_row_created_with_the_switch_off_does_not_retry() -> Result<()> {
+    let fx = tr_fixture(false).await?;
+    let on = fx.second_replica_with(true).await?;
+    let worker = register_worker(&on.router, &["script"]).await;
+    for (created_on, retries) in [(&fx.router, false), (&on.router, true)] {
+        let job_id = execute_etl(created_on, "retry-deferred-later").await?;
+        assert_eq!(
+            step(&fx.pool, job_id, "call").await?.action_type,
+            "deferred"
+        );
+        claim_and_report_on(
+            &on.router,
+            &worker,
+            job_id,
+            "first",
+            json!({"exit_code": 0}),
+        )
+        .await;
+        let call = step(&fx.pool, job_id, "call").await?;
+        assert_eq!(call.status, "running", "{:?}", call.error_message);
+        assert_eq!(
+            call.task_revision.as_deref(),
+            Some(fx.commits.etl_release.as_str())
+        );
+        assert_eq!(call.input_template.is_some(), retries);
+        let kids = children(&fx.pool, job_id).await?;
+        assert_eq!(kids.len(), 1);
+        fail_child_on(&fx.pool, &on.state, kids[0].job_id, "a").await?;
+        let call = step(&fx.pool, job_id, "call").await?;
+        if retries {
+            assert_eq!(call.max_retries, Some(2));
+            assert_eq!((call.status.as_str(), call.retry_attempt), ("ready", 1));
+        } else {
+            assert_eq!(call.max_retries, None);
+            assert_eq!((call.status.as_str(), call.retry_attempt), ("failed", 0));
+        }
+    }
+    Ok(())
+}
+
+/// T25 (empty ref): a templated task ref that rendered empty on attempt 0
+/// resolved to "no ref". The retry does not render it again, although it
+/// would now render a branch: the second child stays unpinned.
+#[tokio::test]
+async fn empty_templated_task_ref_stays_unpinned_on_the_retry() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let parent = execute_etl(&fx.router, "retry-empty-ref").await?;
+    let call = step(&fx.pool, parent, "call").await?;
+    assert_eq!(call.status, "running", "{:?}", call.error_message);
+    assert!(call.task_ref.is_none() && call.task_revision.is_none());
+    let kids = children(&fx.pool, parent).await?;
+    assert_eq!(kids.len(), 1);
+    assert_eq!(kids[0].git_ref, None);
+
+    sqlx::query(
+        "UPDATE job_step SET input = $3, input_template = $3 \
+         WHERE job_id = $1 AND step_name = $2",
+    )
+    .bind(parent)
+    .bind("call")
+    .bind(json!({"branch": "release/2.3"}))
+    .execute(&fx.pool)
+    .await?;
+    fail_child_on(&fx.pool, &fx.state, kids[0].job_id, "a").await?;
+    let call = step(&fx.pool, parent, "call").await?;
+    assert_eq!((call.status.as_str(), call.retry_attempt), ("ready", 1));
+
+    wake_retries_on(&fx.pool, &fx.state, parent).await?;
+    let call = step(&fx.pool, parent, "call").await?;
+    let kids = children(&fx.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "{:?}", call.error_message);
+    assert_eq!(kids[1].parent_step_attempt, Some(1));
+    assert_eq!(kids[1].git_ref, None, "unpinned");
+    assert_eq!(kids[1].revision, kids[0].revision);
+    assert!(call.task_ref.is_none() && call.task_revision.is_none());
     Ok(())
 }
