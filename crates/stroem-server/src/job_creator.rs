@@ -1341,6 +1341,7 @@ pub(crate) async fn compute_depth(pool: &PgPool, job: &JobRow) -> Result<u32> {
     let mut depth = 0u32;
     let mut current_parent = job.parent_job_id;
     while let Some(parent_id) = current_parent {
+        crate::retry_wake::beat(); // one job read per level (spec 2026-12-09 § 4.6)
         depth += 1;
         if depth >= MAX_TASK_DEPTH {
             break;

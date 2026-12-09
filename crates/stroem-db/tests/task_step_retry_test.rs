@@ -111,6 +111,23 @@ async fn t18d_pool_insert_of_2150_rows_succeeds() -> Result<()> {
     Ok(())
 }
 
+/// `create_steps` (the pool form): a failure in the second statement leaves
+/// no row of the first one.
+#[tokio::test]
+async fn t18d_pool_insert_failure_in_a_later_chunk_writes_nothing() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job_id = make_job(&pool).await?;
+    let mut steps: Vec<NewJobStep> = (0..2150)
+        .map(|i| script_step(job_id, &format!("s{i}"), "pending"))
+        .collect();
+    // A duplicate primary key in the second statement.
+    steps[1500].step_name = "s3".to_string();
+    let err = JobStepRepo::create_steps(&pool, &steps).await;
+    assert!(err.is_err(), "duplicate step name must fail the insert");
+    assert_eq!(count_steps(&pool, job_id).await?, 0);
+    Ok(())
+}
+
 // ─── helpers for `type: task` rows and their children ─────────────────
 
 /// A `type: task` row. `eligible` writes an `input_template` (the switch

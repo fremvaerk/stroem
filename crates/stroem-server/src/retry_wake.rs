@@ -68,14 +68,40 @@ async fn run_loop(state: AppState, cancel: CancellationToken) {
         if !state.leader.is_leader() {
             continue;
         }
-        if !legacy_checked {
-            legacy_checked = true;
-            if let Err(e) = warn_legacy_rows(&state).await {
-                tracing::error!("Failed to list legacy task step rows: {:#}", e);
-            }
-        }
+        check_legacy_rows_once(&state, &mut legacy_checked).await;
         if let Err(e) = tick(&state, &mut cursor).await {
             tracing::error!("Task step retry tick failed: {:#}", e);
+        }
+    }
+}
+
+/// The warning for a legacy row (spec § 5).
+const LEGACY_ROW_WARNING: &str = "legacy task step row (retry_attempt > 0, no input template): \
+     the rollout precondition of task step retry is not met; let the job finish or cancel it. \
+     A type: task row: its unstamped children are stale, and the step fails at its own \
+     step timeout. A for_each placeholder has no such fallback (it is never dispatched or \
+     timed out): it waits until the job is cancelled";
+
+/// The loop's legacy-row check at a leader tick: [`warn_legacy_rows`]
+/// until one scan succeeds (`checked`), so once per process. Returns the
+/// rows it warned about, `None` when it did not scan or the scan failed.
+pub async fn check_legacy_rows_once(
+    state: &AppState,
+    checked: &mut bool,
+) -> Option<Vec<(Uuid, String)>> {
+    if *checked {
+        return None;
+    }
+    // Checked only once a scan succeeded: a failed scan (the database
+    // briefly unreachable) is tried again at the next leader tick.
+    match warn_legacy_rows(state).await {
+        Ok(rows) => {
+            *checked = true;
+            Some(rows)
+        }
+        Err(e) => {
+            tracing::error!("Failed to list legacy task step rows: {:#}", e);
+            None
         }
     }
 }
@@ -90,9 +116,7 @@ pub async fn warn_legacy_rows(state: &AppState) -> Result<Vec<(Uuid, String)>> {
         tracing::warn!(
             %job_id,
             step = %step_name,
-            "legacy task step row (retry_attempt > 0, no input template): \
-             the rollout precondition of task step retry is not met; its \
-             unstamped children are stale and the step fails at its own timeout"
+            "{LEGACY_ROW_WARNING}"
         );
     }
     Ok(rows)
@@ -111,7 +135,8 @@ pub async fn tick(state: &AppState, cursor: &mut Option<Uuid>) -> Result<usize> 
 
 /// One tick of the retry loop, at most `max_jobs` jobs: list the jobs with a
 /// due retry row after `cursor` and `advance` each inside the retry-wake
-/// scope. Returns the number of jobs it advanced.
+/// scope, while this replica is the leader. Returns the number of jobs it
+/// advanced.
 ///
 /// The cursor moves past every job whatever its result, so a job whose wake
 /// cannot dispatch (its row stays due) never holds the head of the list; a
@@ -124,7 +149,18 @@ pub async fn tick_bounded(
 ) -> Result<usize> {
     let beat = Arc::clone(&state.background_tasks.retry_wake_beat);
     let jobs = stroem_db::JobRepo::list_due_retry_jobs(&state.pool, *cursor, max_jobs).await?;
-    for &job_id in &jobs {
+    for (done, &job_id) in jobs.iter().enumerate() {
+        // HA gate per job, not only per tick: a replica that lost the
+        // leadership during a long `advance` starts no further job of this
+        // batch (the new leader's loop does). The cursor stays at the last
+        // job done.
+        if !state.leader.is_leader() {
+            tracing::info!(
+                jobs_done = done,
+                "task step retry tick stopped: no longer the leader"
+            );
+            return Ok(done);
+        }
         beat.beat();
         if let Err(e) = scope(Arc::clone(&beat), state.settlement().advance(job_id)).await {
             tracing::warn!(%job_id, "task step retry wake failed: {:#}", e);
@@ -140,6 +176,16 @@ pub async fn tick_bounded(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A legacy row is a `type: task` row OR a `for_each` placeholder; the
+    /// warning names what the operator must do for each (spec § 4.1).
+    #[test]
+    fn the_legacy_warning_covers_task_rows_and_placeholders() {
+        assert!(LEGACY_ROW_WARNING.contains("let the job finish or cancel it"));
+        assert!(LEGACY_ROW_WARNING.contains("step timeout"));
+        assert!(LEGACY_ROW_WARNING.contains("for_each placeholder"));
+        assert!(LEGACY_ROW_WARNING.contains("until the job is cancelled"));
+    }
 
     #[tokio::test]
     async fn the_scope_is_seen_inside_and_beats_only_there() {

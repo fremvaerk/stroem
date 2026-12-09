@@ -196,6 +196,20 @@ tasks:
         action: gate-action
       g3:
         action: gate-action
+  # Three approvals that one `advance` of the job suspends.
+  gates-after-work:
+    flow:
+      first:
+        action: work
+      g1:
+        action: gate-action
+        depends_on: [first]
+      g2:
+        action: gate-action
+        depends_on: [first]
+      g3:
+        action: gate-action
+        depends_on: [first]
 
   # T18: a task step with a long retry delay and two worker siblings.
   retry-with-siblings:
@@ -1312,6 +1326,103 @@ async fn dispatch_after_the_parent_turned_terminal_creates_no_child() -> Result<
     Ok(())
 }
 
+/// Wait until a backend of this test's database waits on a lock, or `done`
+/// is set (the work under test finished without waiting).
+async fn wait_for_a_lock_waiter(pool: &PgPool, done: &std::sync::atomic::AtomicBool) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    loop {
+        if done.load(std::sync::atomic::Ordering::SeqCst) {
+            return Ok(());
+        }
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity \
+             WHERE wait_event_type = 'Lock' AND datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await?;
+        if waiting > 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            std::time::Instant::now() < deadline,
+            "nothing waited on a lock"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// T21 (in flight): the parent's cancel commits while a dispatcher that
+/// already read the row `ready` (and the job `running`) waits to claim it.
+/// The claim sees the job terminal: no child, the row is left as it was.
+#[tokio::test]
+async fn a_cancel_that_commits_during_the_dispatch_wins_over_the_claim() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    let cfg = app
+        .state
+        .workspaces
+        .get_config("default")
+        .await
+        .expect("ws");
+    let task = cfg.tasks.get("retry-plain").expect("task").clone();
+
+    // The cancel's job write, in flight: it holds the job row.
+    let mut cancel = app.pool.begin().await?;
+    sqlx::query("SELECT 1 FROM job WHERE job_id = $1 FOR UPDATE")
+        .bind(parent)
+        .execute(&mut *cancel)
+        .await?;
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let hb = Arc::new(stroem_server::state::Heartbeat::default());
+    let dispatch = async {
+        let r = stroem_server::retry_wake::scope(
+            hb,
+            stroem_server::settlement::dispatch::handle_task_steps(
+                &app.state.workspaces,
+                &app.pool,
+                &cfg,
+                "default",
+                parent,
+                &task,
+                app.state.job_defaults(),
+                &stroem_server::render_context::Snapshots::default(),
+            ),
+        )
+        .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let commit_the_cancel = async {
+        wait_for_a_lock_waiter(&app.pool, &done).await?;
+        sqlx::query("UPDATE job SET status = 'cancelled' WHERE job_id = $1")
+            .bind(parent)
+            .execute(&mut *cancel)
+            .await?;
+        cancel.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (dispatched, committed) = tokio::join!(dispatch, commit_the_cancel);
+    committed?;
+    dispatched?;
+
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        1,
+        "no child after the cancel"
+    );
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!(
+        (run.status.as_str(), run.retry_attempt),
+        ("ready", 1),
+        "nothing written: {:?}",
+        run.error_message
+    );
+    Ok(())
+}
+
 /// Record, at each INSERT of a child job, its parent's status and whether
 /// the parent has a start time (a trigger in the test database).
 async fn record_the_parent_at_each_child_insert(pool: &PgPool) -> Result<()> {
@@ -2390,6 +2501,30 @@ const TR_MAIN_TASKS: &str = r#"
         action: call-local
         ref: "{{ 'release/' ~ '2.3' }}"
         depends_on: [first]
+  one-deferred:
+    flow:
+      first:
+        action: hello
+      d1:
+        action: call-local
+        ref: "{{ 'release/' ~ '2.3' }}"
+        depends_on: [first]
+  three-deferred:
+    flow:
+      first:
+        action: hello
+      d1:
+        action: call-local
+        ref: "{{ 'release/' ~ '2.3' }}"
+        depends_on: [first]
+      d2:
+        action: call-local
+        ref: "{{ 'release/' ~ '2.3' }}"
+        depends_on: [first]
+      d3:
+        action: call-local
+        ref: "{{ 'release/' ~ '2.3' }}"
+        depends_on: [first]
 "#;
 
 async fn tr_fixture(task_step_retry: bool) -> Result<PinnedFixture> {
@@ -2930,6 +3065,24 @@ async fn beats_per_approval_suspended_in_a_retry_childs_initialisation() -> Resu
     Ok(())
 }
 
+/// T18b: an `advance` that suspends approvals beats once per approval it
+/// suspends AND once per approval in the pass that logs and fires the
+/// `on_suspended` hooks of the newly suspended steps.
+#[tokio::test]
+async fn beats_per_approval_suspended_and_announced_by_an_advance() -> Result<()> {
+    let app = app_with(true).await?;
+    let job_id = execute(&app, "gates-after-work").await?;
+    JobStepRepo::mark_completed(&app.pool, job_id, "first", Some(json!({}))).await?;
+    let beats = beats_of(app.state.settlement().advance(job_id)).await?;
+    for g in ["g1", "g2", "g3"] {
+        assert_eq!(step(&app.pool, job_id, g).await?.status, "suspended");
+    }
+    // The cascade's promotion (1 statement), the approvals suspended (3),
+    // the newly suspended steps announced (3).
+    assert!(beats >= 7, "{beats}");
+    Ok(())
+}
+
 /// T18b: an advance that reconciles several descendants beats once per
 /// descendant.
 #[tokio::test]
@@ -3048,8 +3201,96 @@ async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
         .execute(&app.pool)
         .await?;
 
-    let warned = stroem_server::retry_wake::warn_legacy_rows(&app.state).await?;
-    assert_eq!(warned, vec![(legacy, "run".to_string())]);
+    // The loop's own step (`run_loop` calls it at each leader tick).
+    let mut checked = false;
+    let warned = stroem_server::retry_wake::check_legacy_rows_once(&app.state, &mut checked).await;
+    assert_eq!(warned, Some(vec![(legacy, "run".to_string())]));
+    assert!(checked);
+    Ok(())
+}
+
+/// T27 (leader warning): a scan that fails (the database is unreachable at
+/// the first leader tick) is tried again at the next one; a scan that
+/// succeeds warns once per process.
+#[tokio::test]
+async fn a_failed_legacy_scan_is_tried_again_at_the_next_tick() -> Result<()> {
+    let app = app_with(true).await?;
+    let legacy = execute(&app, "retry-plain").await?;
+    schedule_retry(&app.pool, legacy, "run", 1, 3600).await?;
+    sqlx::query("UPDATE job_step SET input_template = NULL WHERE job_id = $1")
+        .bind(legacy)
+        .execute(&app.pool)
+        .await?;
+
+    let mut unreachable = app.state.clone();
+    unreachable.pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_lazy_with((*app.pool.connect_options()).clone());
+    unreachable.pool.close().await;
+
+    let mut checked = false;
+    let warned =
+        stroem_server::retry_wake::check_legacy_rows_once(&unreachable, &mut checked).await;
+    assert_eq!(warned, None);
+    assert!(!checked, "a failed scan is not a check");
+
+    let warned = stroem_server::retry_wake::check_legacy_rows_once(&app.state, &mut checked).await;
+    assert_eq!(warned, Some(vec![(legacy, "run".to_string())]));
+    assert!(checked);
+    let warned = stroem_server::retry_wake::check_legacy_rows_once(&app.state, &mut checked).await;
+    assert_eq!(warned, None, "once per process");
+    Ok(())
+}
+
+/// A replica that loses the leadership during a tick starts no further
+/// job of that tick: the job in progress finishes, the next one is left to
+/// the new leader, and the cursor stays at the last job done.
+#[tokio::test]
+async fn a_tick_stops_at_a_lost_leadership() -> Result<()> {
+    let app = app_with(true).await?;
+    let mut jobs = Vec::new();
+    for _ in 0..2 {
+        let parent = execute(&app, "retry-plain").await?;
+        let first = children(&app.pool, parent).await?[0].job_id;
+        fail_child(&app, first, "work").await?;
+        make_due(&app.pool, parent).await?;
+        jobs.push(parent);
+    }
+    jobs.sort();
+    let (a, b) = (jobs[0], jobs[1]);
+
+    // The first job's claim waits on a lock that this test holds.
+    let mut holder = app.pool.begin().await?;
+    sqlx::query("SELECT 1 FROM job WHERE job_id = $1 FOR UPDATE")
+        .bind(a)
+        .execute(&mut *holder)
+        .await?;
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let mut cursor = None;
+    let tick = async {
+        let r = stroem_server::retry_wake::tick(&app.state, &mut cursor).await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let lose_the_leadership = async {
+        wait_for_a_lock_waiter(&app.pool, &done).await?;
+        app.state.leader.set_for_test(false);
+        holder.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (ticked, lost) = tokio::join!(tick, lose_the_leadership);
+    lost?;
+    assert_eq!(ticked?, 1);
+    assert_eq!(cursor, Some(a));
+    assert_eq!(
+        children(&app.pool, a).await?.len(),
+        2,
+        "the job in progress"
+    );
+    assert_eq!(
+        children(&app.pool, b).await?.len(),
+        1,
+        "no new job as a follower"
+    );
     Ok(())
 }
 
@@ -3207,6 +3448,91 @@ async fn beats_per_deferred_row_resolved() -> Result<()> {
     // The deferred row resolved (1) on top of the 4 beats of the rest of
     // this advance (cascade changes, dispatch, the child's flow step).
     assert!(beats >= 5, "{beats}");
+    Ok(())
+}
+
+/// The beats of one deferred-resolution pass over `task`'s deferred rows
+/// (promoted by a cascade after `first` completed), with the job's pin memo
+/// seeded with `pins` (workspace, ref, commit) first. Every deferred row
+/// resolves.
+async fn deferred_pass_beats(
+    fx: &PinnedFixture,
+    task_name: &str,
+    pins: &[(&str, &str, &str)],
+) -> Result<u64> {
+    let job_id = execute_etl(&fx.router, task_name).await?;
+    JobRepo::mark_running_if_pending_server(&fx.pool, job_id).await?;
+    JobStepRepo::mark_completed(&fx.pool, job_id, "first", Some(json!({}))).await?;
+    let cfg = fx.state.workspaces.get_config("etl").await.expect("etl");
+    let task = cfg.tasks.get(task_name).expect("task").clone();
+    let snapshots = stroem_server::render_context::Snapshots::default();
+    stroem_server::cascade::execute(&fx.pool, job_id, &task, Some(&cfg), &snapshots).await?;
+    for (ws, git_ref, commit) in pins {
+        stroem_db::JobRefPinRepo::insert_first_wins(&fx.pool, job_id, ws, git_ref, commit).await?;
+    }
+    let deferred: Vec<String> = JobStepRepo::get_steps_for_job(&fx.pool, job_id)
+        .await?
+        .into_iter()
+        .filter(|s| s.action_type == "deferred")
+        .map(|s| s.step_name)
+        .collect();
+    assert!(!deferred.is_empty());
+    let beats = beats_of(stroem_server::settlement::deferred::resolve_deferred_steps(
+        &fx.state.workspaces,
+        &fx.pool,
+        &cfg,
+        "etl",
+        job_id,
+        &task,
+        fx.state.job_defaults(),
+        &snapshots,
+    ))
+    .await?;
+    for name in &deferred {
+        let row = step(&fx.pool, job_id, name).await?;
+        assert_eq!(
+            (row.status.as_str(), row.action_type.as_str()),
+            ("ready", "task"),
+            "{name}: {:?}",
+            row.error_message
+        );
+    }
+    Ok(beats)
+}
+
+/// T18b: deferred resolution beats once per row: three rows with the same
+/// work each give three times the beats of one row (a beat per batch would
+/// give fewer).
+#[tokio::test]
+async fn deferred_resolution_beats_scale_with_the_rows() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let release = fx.commits.etl_release.clone();
+    let memo = [("etl", "release/2.3", release.as_str())];
+    let one = deferred_pass_beats(&fx, "one-deferred", &memo).await?;
+    let three = deferred_pass_beats(&fx, "three-deferred", &memo).await?;
+    assert!(one >= 1, "{one}");
+    assert!(three >= 3 * one, "one row: {one}, three rows: {three}");
+    Ok(())
+}
+
+/// T18b: deferred resolution beats once per pin it loads (the ref secret
+/// set of each row reads every commit of the job's pin memo) and once per
+/// memo entry it writes back.
+#[tokio::test]
+async fn deferred_resolution_beats_scale_with_the_pins() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let c = &fx.commits;
+    let release = [("etl", "release/2.3", c.etl_release.as_str())];
+    let three_pins = [
+        ("etl", "release/2.3", c.etl_release.as_str()),
+        ("etl", "main", c.etl_main.as_str()),
+        ("billing", "main", c.billing_main.as_str()),
+    ];
+    let one = deferred_pass_beats(&fx, "one-deferred", &release).await?;
+    let three = deferred_pass_beats(&fx, "one-deferred", &three_pins).await?;
+    // Two more pins: two more loads (the secret set) and two more memo
+    // writes.
+    assert!(three >= one + 4, "one pin: {one}, three pins: {three}");
     Ok(())
 }
 

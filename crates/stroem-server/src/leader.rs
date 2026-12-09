@@ -272,6 +272,14 @@ impl LeaderElection {
         self.paused.store(paused, Ordering::Relaxed);
     }
 
+    /// Make [`Self::is_leader`] report `leader` from now on (an
+    /// [`Self::always`] or [`Self::never`] handle that changes). For tests.
+    #[doc(hidden)]
+    pub fn set_for_test(&self, leader: bool) {
+        let until = if leader { i64::MAX } else { i64::MIN };
+        self.valid_until_ms.store(until, Ordering::Relaxed);
+    }
+
     fn renew(&self, sent_ms: i64, validity: Duration) {
         let validity_ms = i64::try_from(validity.as_millis()).unwrap_or(i64::MAX);
         self.valid_until_ms

@@ -561,6 +561,9 @@ impl Settlement {
             if step.status == StepStatus::Suspended.as_ref()
                 && !previously_suspended.contains(step.step_name.as_str())
             {
+                // One unit of progress of the retry loop (task step retry
+                // spec § 4.6): a log write and the hooks of one step.
+                crate::retry_wake::beat();
                 let rendered_message = step
                     .output
                     .as_ref()

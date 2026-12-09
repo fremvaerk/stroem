@@ -502,6 +502,9 @@ pub(crate) async fn ref_secret_set(
         pins.insert((row.workspace, row.commit));
     }
     for (ws, commit) in pins {
+        // One unit of progress of the retry loop (spec 2026-12-09 § 4.6): a
+        // pin load can be cold.
+        crate::retry_wake::beat();
         let pinned = match workspaces.pinned_config_private(&ws, &commit).await {
             Ok(p) => p,
             Err(e) => return Ok(Err(RenderedRefError::from_error(&e, &ws))),
@@ -532,6 +535,7 @@ pub(crate) async fn select_commit(
         },
     };
     for _ in 0..3 {
+        crate::retry_wake::beat(); // a pin load per try (§ 4.6)
         let pinned = match workspaces.pinned_config_private(owner, &commit).await {
             Ok(p) => p,
             Err(e) => return Ok(Err(fail(e))),
@@ -584,6 +588,7 @@ async fn build_row(
     let ws_set = WorkspaceSet::load(workspaces, workspace_name, Some(workspace_config)).await;
     let job_pin = PinRef::of_job(job);
     for _ in 0..3 {
+        crate::retry_wake::beat(); // a row build per try, pins included (§ 4.6)
         let memo = RefMemo::from_rows(&JobRefPinRepo::list_for_job(pool, job.job_id).await?);
         let ctx = StepRowCtx {
             workspaces,
@@ -624,6 +629,7 @@ async fn build_row(
         }
         let mut agreed = true;
         for entry in memo.entries() {
+            crate::retry_wake::beat(); // one memo write (§ 4.6)
             let stored = JobRefPinRepo::insert_first_wins(
                 pool,
                 job.job_id,
