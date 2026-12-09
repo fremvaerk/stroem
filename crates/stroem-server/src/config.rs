@@ -887,6 +887,12 @@ pub struct ServerConfig {
     /// Pinned ref store (git refs on actions/tasks/triggers). Defaults apply when absent.
     #[serde(default)]
     pub pin_store: Option<PinStoreSection>,
+    /// `retry:` on a `type: task` step or action starts a new child job per
+    /// attempt (task step retry spec 2026-12-09, D2). Off by default: turn it
+    /// on only after every server replica runs this release. Only rows
+    /// created while it is on can retry.
+    #[serde(default)]
+    pub task_step_retry: bool,
 }
 
 /// Resolved server defaults passed into job creation.
@@ -908,6 +914,9 @@ pub struct JobDefaults {
     /// carries a `file` value is refused with
     /// `input_files::InputStorageUnavailable` (file inputs spec § 4.3).
     pub input_storage: bool,
+    /// `ServerConfig::task_step_retry`: a `type: task` row created now gets
+    /// its input template and retry budget (task step retry spec § 4.3, § 4.10).
+    pub task_step_retry: bool,
 }
 
 impl Default for JobDefaults {
@@ -916,6 +925,7 @@ impl Default for JobDefaults {
             step_timeout_secs: None,
             job_timeout_secs: None,
             input_storage: true,
+            task_step_retry: false,
         }
     }
 }
@@ -933,6 +943,7 @@ impl From<&ServerConfig> for JobDefaults {
                 i32::try_from(d.as_secs()).expect("default_job_timeout validated to fit i32")
             }),
             input_storage: true,
+            task_step_retry: config.task_step_retry,
         }
     }
 }
@@ -3233,6 +3244,21 @@ worker_token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         assert!(JobDefaults::from(&config).input_storage);
     }
 
+    /// Task step retry spec § 4.10 (D2): the switch is off by default and
+    /// reaches job creation through `JobDefaults`.
+    #[test]
+    fn test_task_step_retry_switch_reaches_job_defaults() {
+        let config: ServerConfig =
+            serde_yaml::from_str(&make_minimal_config_with_field("")).unwrap();
+        assert!(!config.task_step_retry);
+        assert!(!JobDefaults::from(&config).task_step_retry);
+        assert!(!JobDefaults::default().task_step_retry);
+        let config: ServerConfig =
+            serde_yaml::from_str(&make_minimal_config_with_field("task_step_retry: true\n"))
+                .unwrap();
+        assert!(JobDefaults::from(&config).task_step_retry);
+    }
+
     /// `log_ha_diagnostics` must not emit secret bytes.
     ///
     /// We set up a tracing subscriber that captures log output, call
@@ -3344,6 +3370,7 @@ worker_token: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
             default_job_timeout: None,
             workspace_reload: Default::default(),
             leader: Default::default(),
+            task_step_retry: false,
             pin_store: None,
         }
     }

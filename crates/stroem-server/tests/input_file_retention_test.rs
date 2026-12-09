@@ -126,6 +126,7 @@ async fn build_test_app_inner(job_days: u64, with_blob: bool) -> Result<TestApp>
         default_job_timeout: None,
         workspace_reload: Default::default(),
         leader: Default::default(),
+        task_step_retry: false,
         pin_store: None,
     };
 

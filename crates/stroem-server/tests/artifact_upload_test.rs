@@ -102,6 +102,7 @@ async fn build_test_app_inner(
         default_job_timeout: None,
         workspace_reload: Default::default(),
         leader: Default::default(),
+        task_step_retry: false,
         pin_store: None,
     };
 

@@ -594,7 +594,14 @@ async fn build_row(
             world: &world,
             memo: &memo,
             ws_set: &ws_set,
-            defaults,
+            // The switch at the row's creation decides, not at its resolve
+            // (task step retry spec § 4.10): build the budget as if it were on;
+            // `resolve_deferred_tx` writes a task budget only to a row that
+            // has an input template, and never writes the template.
+            defaults: JobDefaults {
+                task_step_retry: true,
+                ..defaults
+            },
         };
         let row = match resolve_step_row(&ctx, step_name, written, StepStatus::Ready, value).await {
             Ok(row) => row,

@@ -798,7 +798,12 @@ async fn fire_single_hook(
         action,
         Some(rendered_input),
         StepStatus::Ready,
-        defaults,
+        // A hook's input is already rendered: it is never a retry template
+        // (task step retry spec § 2, non-goals).
+        crate::config::JobDefaults {
+            task_step_retry: false,
+            ..defaults
+        },
         None,
         None,
         None,

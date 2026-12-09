@@ -606,6 +606,7 @@ pub async fn pinned_workspace_fixture(opts: PinnedFixtureOpts) -> Result<PinnedF
         leader: Default::default(),
         // The store itself is injected below with `with_pin_store`; the
         // section only carries the claim budget.
+        task_step_retry: false,
         pin_store: opts.claim_load_budget_secs.map(|secs| PinStoreSection {
             claim_load_budget_secs: Some(secs),
             ..Default::default()

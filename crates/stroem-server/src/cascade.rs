@@ -252,6 +252,7 @@ fn synthetic_row(inst: &NewJobStep) -> JobStepRow {
         retry_history: Value::Array(vec![]),
         action_workspace: inst.action_workspace.clone(),
         action_revision: inst.action_revision.clone(),
+        input_template: inst.input_template.clone(),
         ..Default::default()
     }
 }
@@ -563,7 +564,9 @@ fn phase_placeholders(
                     // A deferred placeholder's instances are deferred too; each
                     // is resolved with its own `each` (spec 2026-10-15 § 5.4).
                     ref_template: r.ref_template.clone(),
-                    input_template: None,
+                    // Task step retry spec § 4.10: the placeholder's creation
+                    // decides for all its instances (template and budget).
+                    input_template: r.input_template.clone(),
                 }
             })
             .collect();
@@ -1729,6 +1732,41 @@ mod tests {
             assert_eq!(i.task_workspace.as_deref(), Some("billing"));
             assert_eq!(i.task_ref.as_deref(), Some("v4"));
             assert_eq!(i.task_revision.as_deref(), Some("c2"));
+        }
+    }
+
+    /// Task step retry spec § 4.3, § 4.10: an instance copies the
+    /// placeholder's input template and budget, whatever the switch is when
+    /// the loop expands.
+    #[test]
+    fn expand_instances_copy_the_input_template_and_budget() {
+        let t = task(vec![("p", fs(&[]))]);
+        let mut p = placeholder("p", "pending", "[1, 2]");
+        p.action_type = "task".into();
+        p.input_template = Some(json!({"x": "{{ each }}"}));
+        p.max_retries = Some(2);
+        p.retry_backoff_secs = Some(7);
+        let plan = run(
+            &t,
+            &job(None),
+            &[p],
+            Some(&ws()),
+            &crate::render_context::Snapshots::default(),
+        )
+        .unwrap();
+        let instances = plan
+            .changes
+            .iter()
+            .find_map(|c| match c {
+                Change::Expand { instances, .. } => Some(instances),
+                _ => None,
+            })
+            .expect("p expands");
+        assert_eq!(instances.len(), 2);
+        for i in instances {
+            assert_eq!(i.input_template, Some(json!({"x": "{{ each }}"})));
+            assert_eq!(i.max_retries, Some(2));
+            assert_eq!(i.retry_backoff_secs, Some(7));
         }
     }
 

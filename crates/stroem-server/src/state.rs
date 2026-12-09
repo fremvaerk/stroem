@@ -381,6 +381,7 @@ pub(crate) fn test_app_state_with_pool(
         default_job_timeout: None,
         workspace_reload: Default::default(),
         leader: Default::default(),
+        task_step_retry: false,
         pin_store: None,
     };
     let log_storage = LogStorage::new(log_dir);
@@ -446,6 +447,7 @@ mod tests {
             default_job_timeout: None,
             workspace_reload: Default::default(),
             leader: Default::default(),
+            task_step_retry: false,
             pin_store: None,
         };
         let mgr = WorkspaceManager::from_config("default", WorkspaceConfig::new());
