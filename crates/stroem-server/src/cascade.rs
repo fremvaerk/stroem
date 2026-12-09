@@ -370,6 +370,16 @@ fn phase_rollup(snap: &Snapshot, task: &TaskDef) -> Vec<Change> {
     out
 }
 
+/// One render of the plan (a `when` or a `for_each`), then one unit of
+/// progress of the retry loop (task step retry spec § 4.6): a `vals` filter
+/// runs an external process, so each render can wait. The beat is a
+/// task-local heartbeat, not a database call: `run` stays pure.
+fn render_beat<T>(render: impl FnOnce() -> T) -> T {
+    let out = render();
+    crate::retry_wake::beat();
+    out
+}
+
 /// P1 (merged): cascade-skip + promote with `when`, relayed internally
 /// until stable. Spec §5: replaces the old P1-then-P2 split, which only
 /// ever gave one hop of same-pass relay and gave it asymmetrically
@@ -406,19 +416,21 @@ fn phase_promote(
                         step: r.step_name.clone(),
                     }),
                     (Some(_), None) => {} // no template context: stays pending (today's behaviour)
-                    (Some(w), Some(c)) => match stroem_common::template::evaluate_condition(w, c) {
-                        Ok(true) => batch.push(Change::Promote {
-                            step: r.step_name.clone(),
-                        }),
-                        Ok(false) => batch.push(Change::Skip {
-                            step: r.step_name.clone(),
-                            reason: SkipReason::Condition,
-                        }),
-                        Err(e) => batch.push(Change::Fail {
-                            step: r.step_name.clone(),
-                            error: format!("when condition error: {:#}", e),
-                        }),
-                    },
+                    (Some(w), Some(c)) => {
+                        match render_beat(|| stroem_common::template::evaluate_condition(w, c)) {
+                            Ok(true) => batch.push(Change::Promote {
+                                step: r.step_name.clone(),
+                            }),
+                            Ok(false) => batch.push(Change::Skip {
+                                step: r.step_name.clone(),
+                                reason: SkipReason::Condition,
+                            }),
+                            Err(e) => batch.push(Change::Fail {
+                                step: r.step_name.clone(),
+                                error: format!("when condition error: {:#}", e),
+                            }),
+                        }
+                    }
                 },
             }
         }
@@ -473,7 +485,7 @@ fn phase_placeholders(
             Gate::Open => {}
         }
         if let Some(w) = &r.when_condition {
-            match stroem_common::template::evaluate_condition(w, ctx) {
+            match render_beat(|| stroem_common::template::evaluate_condition(w, ctx)) {
                 Ok(true) => {}
                 Ok(false) => {
                     out.push(Change::Skip {
@@ -492,7 +504,7 @@ fn phase_placeholders(
             }
         }
         let expr = r.for_each_expr.as_deref().unwrap_or("");
-        let items = match parse_for_each_items(expr, ctx) {
+        let items = match render_beat(|| parse_for_each_items(expr, ctx)) {
             Ok(items) => items,
             Err(e) => {
                 out.push(Change::Fail {
@@ -777,6 +789,8 @@ pub async fn apply(
                     i += 1;
                 }
                 for (reason, names) in buckets {
+                    // One statement per skip reason (spec § 4.6).
+                    crate::retry_wake::beat();
                     let n = JobStepRepo::skip_steps_tx(&mut **tx, job_id, &names, reason.as_str())
                         .await?;
                     expect_rows(n, names.len(), &names.join(","))?;

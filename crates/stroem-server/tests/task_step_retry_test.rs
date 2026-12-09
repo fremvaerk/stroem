@@ -110,6 +110,12 @@ actions:
   run-three-gates:
     type: task
     task: three-gates
+  run-fan-child1:
+    type: task
+    task: fan-child1
+  run-one-gate:
+    type: task
+    task: one-gate
 
 tasks:
   child:
@@ -550,6 +556,108 @@ tasks:
         retry:
           max_attempts: 3
           delay: 1s
+
+  # Differential beat tests (spec § 4.6): the same flow with fewer items.
+  fan-child1:
+    flow:
+      fan:
+        action: run-child
+        for_each: [1]
+  retry-fan1:
+    flow:
+      run:
+        action: run-fan-child1
+        retry:
+          max_attempts: 3
+          delay: 1s
+  task-loop-retry3:
+    flow:
+      fan:
+        action: run-child
+        for_each: [1, 2, 3]
+        retry:
+          max_attempts: 3
+          delay: 1s
+  one-gate:
+    flow:
+      g1:
+        action: gate-action
+  retry-one-gate:
+    flow:
+      run:
+        action: run-one-gate
+        retry:
+          max_attempts: 3
+          delay: 1s
+  gate-after-work:
+    flow:
+      first:
+        action: work
+      g1:
+        action: gate-action
+        depends_on: [first]
+  # Conditional steps that one cascade renders (2 or 4).
+  when2:
+    flow:
+      first:
+        action: work
+      c1:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+      c2:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+  when4:
+    flow:
+      first:
+        action: work
+      c1:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+      c2:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+      c3:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+      c4:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+  # Conditional loops whose `when` and `for_each` one cascade renders.
+  loops1:
+    flow:
+      first:
+        action: work
+      l1:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+        for_each: "{{ [1] | json_encode() }}"
+  loops3:
+    flow:
+      first:
+        action: work
+      l1:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+        for_each: "{{ [1] | json_encode() }}"
+      l2:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+        for_each: "{{ [1] | json_encode() }}"
+      l3:
+        action: work
+        depends_on: [first]
+        when: "{{ true }}"
+        for_each: "{{ [1] | json_encode() }}"
 "#;
 
 /// Workspace `owner`: a task with a connection-typed input, and a shared
@@ -2872,6 +2980,42 @@ async fn beats_of<F: std::future::Future<Output = Result<()>>>(f: F) -> Result<u
     Ok(hb.beats())
 }
 
+/// A differential beat bound (spec § 4.6): the flow with `k` more items of
+/// one beat site gives at least `per_item` more beats per item, where
+/// `per_item` counts every beat site that runs once per item of that flow
+/// (listed at each call). So removing any one of those sites, the one under
+/// test included, fails the bound, and a site that beats a constant number
+/// of times (a pass, a promotion statement) cannot satisfy it.
+#[track_caller]
+fn assert_beats_per_item(fewer: u64, more: u64, k: u64, per_item: u64) {
+    assert!(
+        more >= fewer + k * per_item,
+        "fewer items: {fewer} beats, {k} more items: {more} beats; expected at least \
+         {per_item} more per item"
+    );
+}
+
+/// The beats of the `advance` that creates the retry child of `task`'s
+/// `run` row (scheduled due at attempt 1).
+async fn retry_child_beats(app: &App, task: &str) -> Result<(Uuid, u64)> {
+    let parent = execute(app, task).await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1, "{task}");
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    let beats = beats_of(app.state.settlement().advance(parent)).await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "{task}: the retry child");
+    Ok((kids[1].job_id, beats))
+}
+
+/// The beats of the `advance` of a fresh `task` job after its `first` step
+/// completed.
+async fn beats_after_first(app: &App, task: &str) -> Result<(Uuid, u64)> {
+    let job_id = execute(app, task).await?;
+    JobStepRepo::mark_completed(&app.pool, job_id, "first", Some(json!({}))).await?;
+    let beats = beats_of(app.state.settlement().advance(job_id)).await?;
+    Ok((job_id, beats))
+}
+
 /// Replace the input template of `job_id`'s `step` (task rows only) with
 /// one that fails to render.
 async fn break_template(pool: &PgPool, job_id: Uuid) -> Result<()> {
@@ -3160,53 +3304,55 @@ async fn a_tick_after_the_parents_cancel_creates_no_child() -> Result<()> {
 }
 
 /// T18b: a retry child whose initialisation creates grandchildren beats
-/// once per child created.
+/// once per grandchild created (1 vs 3 grandchildren).
 #[tokio::test]
 async fn beats_per_grandchild_created_in_a_retry_childs_initialisation() -> Result<()> {
     let app = app_with(true).await?;
-    let parent = execute(&app, "retry-fan").await?;
-    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
-    let beats = beats_of(app.state.settlement().advance(parent)).await?;
-    let kids = children(&app.pool, parent).await?;
-    assert_eq!(kids.len(), 2);
-    assert_eq!(children(&app.pool, kids[1].job_id).await?.len(), 3);
-    // A row dispatched per job created (`run`, then each `fan[i]`: 1 + 3),
-    // a flow step prepared per job (1 + 3), the loop's expansion (1 change).
-    assert!(beats >= 9, "{beats}");
+    let (_, one) = retry_child_beats(&app, "retry-fan1").await?;
+    let (kid, three) = retry_child_beats(&app, "retry-fan").await?;
+    assert_eq!(children(&app.pool, kid).await?.len(), 3);
+    // Per grandchild (7): its row dispatched (`dispatch.rs` task row), its
+    // flow step prepared and inserted (`job_creator.rs` flow step, insert
+    // statement), its depth level read (`compute_depth`), and its own
+    // initialisation's dispatch round, deferred pass and task pass.
+    assert_beats_per_item(one, three, 2, 7);
     Ok(())
 }
 
-/// T18b: a batch whose rows all fail to render beats once per row.
+/// T18b: a batch whose rows all fail to render beats once per row (2 vs 3
+/// rows).
 #[tokio::test]
 async fn beats_per_row_of_a_batch_that_fails_to_render() -> Result<()> {
     let app = app_with(true).await?;
-    let parent = execute(&app, "task-loop-retry").await?;
-    for kid in children(&app.pool, parent).await? {
-        fail_child(&app, kid.job_id, "work").await?;
+    let mut beats = Vec::new();
+    for (task, rows) in [("task-loop-retry", 2), ("task-loop-retry3", 3)] {
+        let parent = execute(&app, task).await?;
+        for kid in children(&app.pool, parent).await? {
+            fail_child(&app, kid.job_id, "work").await?;
+        }
+        break_template(&app.pool, parent).await?;
+        make_due(&app.pool, parent).await?;
+        beats.push(beats_of(app.state.settlement().advance(parent)).await?);
+        assert_eq!(
+            children(&app.pool, parent).await?.len(),
+            rows,
+            "{task}: no retry child"
+        );
     }
-    break_template(&app.pool, parent).await?;
-    make_due(&app.pool, parent).await?;
-    let beats = beats_of(app.state.settlement().advance(parent)).await?;
-    assert_eq!(
-        children(&app.pool, parent).await?.len(),
-        2,
-        "no retry child"
-    );
-    // A failure recorded per row (2), the loop's own outcome (1 change).
-    assert!(beats >= 3, "{beats}");
+    // Per row (1): its dispatch (`dispatch.rs` task row), which fails it.
+    assert_beats_per_item(beats[0], beats[1], 1, 1);
     Ok(())
 }
 
-/// T18b: the job creator beats once per flow step it prepares.
+/// T18b: the job creator beats once per flow step it prepares (a retry
+/// child of 1 vs 3 flow steps).
 #[tokio::test]
 async fn beats_per_flow_step_prepared_by_the_creator() -> Result<()> {
     let app = app_with(true).await?;
-    let parent = execute(&app, "retry-three-steps").await?;
-    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
-    let beats = beats_of(app.state.settlement().advance(parent)).await?;
-    assert_eq!(children(&app.pool, parent).await?.len(), 2);
-    // The dispatched row (1) and the child's three flow steps (3).
-    assert!(beats >= 4, "{beats}");
+    let (_, one) = retry_child_beats(&app, "retry-plain").await?;
+    let (_, three) = retry_child_beats(&app, "retry-three-steps").await?;
+    // Per flow step (1): its preparation (`job_creator.rs` flow step).
+    assert_beats_per_item(one, three, 2, 1);
     Ok(())
 }
 
@@ -3262,13 +3408,14 @@ async fn file_retry_beats(app: &App, task: &str, fields: &[&str]) -> Result<u64>
 
 /// T18b (spec § 4.6): attaching the files of a retry child beats once per
 /// file field (one lock, check and insert each, in the creation
-/// transaction).
+/// transaction): 1 vs 2 fields.
 #[tokio::test]
 async fn beats_scale_with_the_file_fields_of_a_retry_child() -> Result<()> {
     let app = app_with(true).await?;
     let one = file_retry_beats(&app, "file-retry", &["data_file"]).await?;
     let two = file_retry_beats(&app, "file2-retry", &["data_file", "extra_file"]).await?;
-    assert!(two > one, "one field: {one}, two fields: {two}");
+    // Per field (1): its attachment (`input_files/accept.rs`).
+    assert_beats_per_item(one, two, 1, 1);
     Ok(())
 }
 
@@ -3298,23 +3445,18 @@ async fn beats_per_insert_chunk_of_a_retry_childs_loop() -> Result<()> {
     let app = app_with(true).await?;
     let one_chunk = fan_retry_beats(&app, "retry-fan1000", 1000).await?;
     let two_chunks = fan_retry_beats(&app, "retry-fan1001", 1001).await?;
-    assert!(
-        two_chunks > one_chunk,
-        "1 000 rows: {one_chunk}, 1 001 rows: {two_chunks}"
-    );
+    // Per insert statement (1): the progress callback (`cascade.rs`
+    // expansion).
+    assert_beats_per_item(one_chunk, two_chunks, 1, 1);
     Ok(())
 }
 
 /// T18b (spec § 4.6): the task dispatch repeats its pass while a pass fails
-/// a row, and each pass beats: a due row that fails to render is one row
-/// (one beat) in the first pass, and a second pass finds nothing (one beat
-/// each).
+/// a row, and each pass beats. A due row that fails to render takes two
+/// passes (the second finds nothing); a row that is not due takes one.
 #[tokio::test]
 async fn beats_per_task_dispatch_pass() -> Result<()> {
     let app = app_with(true).await?;
-    let parent = execute(&app, "retry-plain").await?;
-    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
-    break_template(&app.pool, parent).await?;
     let cfg = app
         .state
         .workspaces
@@ -3322,71 +3464,72 @@ async fn beats_per_task_dispatch_pass() -> Result<()> {
         .await
         .expect("ws");
     let task = cfg.tasks.get("retry-plain").expect("task").clone();
-    let beats = beats_of(stroem_server::settlement::dispatch::handle_task_steps(
-        &app.state.workspaces,
-        &app.pool,
-        &cfg,
-        "default",
-        parent,
-        &task,
-        app.state.job_defaults(),
-        &stroem_server::render_context::Snapshots::default(),
-    ))
-    .await?;
-    assert_eq!(step(&app.pool, parent, "run").await?.status, "failed");
-    assert!(beats >= 3, "{beats}");
+    let mut beats = Vec::new();
+    for due_in in [3600, -1] {
+        let parent = execute(&app, "retry-plain").await?;
+        schedule_retry(&app.pool, parent, "run", 1, due_in).await?;
+        break_template(&app.pool, parent).await?;
+        beats.push(
+            beats_of(stroem_server::settlement::dispatch::handle_task_steps(
+                &app.state.workspaces,
+                &app.pool,
+                &cfg,
+                "default",
+                parent,
+                &task,
+                app.state.job_defaults(),
+                &stroem_server::render_context::Snapshots::default(),
+            ))
+            .await?,
+        );
+        let expected = if due_in > 0 { "ready" } else { "failed" };
+        assert_eq!(step(&app.pool, parent, "run").await?.status, expected);
+    }
+    // One more pass (`dispatch.rs` pass) and the row it fails (`dispatch.rs`
+    // task row): 2.
+    assert_beats_per_item(beats[0], beats[1], 1, 2);
     Ok(())
 }
 
 /// T18b: a retry child whose initialisation suspends approvals beats once
-/// per approval.
+/// per approval (1 vs 3 approvals).
 #[tokio::test]
 async fn beats_per_approval_suspended_in_a_retry_childs_initialisation() -> Result<()> {
     let app = app_with(true).await?;
-    let parent = execute(&app, "retry-three-gates").await?;
-    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
-    let beats = beats_of(app.state.settlement().advance(parent)).await?;
-    let kids = children(&app.pool, parent).await?;
-    assert_eq!(kids.len(), 2);
+    let (_, one) = retry_child_beats(&app, "retry-one-gate").await?;
+    let (kid, three) = retry_child_beats(&app, "retry-three-gates").await?;
     for g in ["g1", "g2", "g3"] {
-        assert_eq!(
-            step(&app.pool, kids[1].job_id, g).await?.status,
-            "suspended"
-        );
+        assert_eq!(step(&app.pool, kid, g).await?.status, "suspended");
     }
-    // The dispatched row (1), three flow steps prepared (3), three approvals
-    // suspended (3).
-    assert!(beats >= 7, "{beats}");
+    // Per approval (2): its flow step prepared (`job_creator.rs` flow
+    // step), its suspension (`dispatch.rs` approval row).
+    assert_beats_per_item(one, three, 2, 2);
     Ok(())
 }
 
 /// T18b: an `advance` that suspends approvals beats once per approval it
 /// suspends AND once per approval in the pass that logs and fires the
-/// `on_suspended` hooks of the newly suspended steps.
+/// `on_suspended` hooks of the newly suspended steps (1 vs 3 approvals).
 #[tokio::test]
 async fn beats_per_approval_suspended_and_announced_by_an_advance() -> Result<()> {
     let app = app_with(true).await?;
-    let job_id = execute(&app, "gates-after-work").await?;
-    JobStepRepo::mark_completed(&app.pool, job_id, "first", Some(json!({}))).await?;
-    let beats = beats_of(app.state.settlement().advance(job_id)).await?;
+    let (_, one) = beats_after_first(&app, "gate-after-work").await?;
+    let (job_id, three) = beats_after_first(&app, "gates-after-work").await?;
     for g in ["g1", "g2", "g3"] {
         assert_eq!(step(&app.pool, job_id, g).await?.status, "suspended");
     }
-    // The cascade's promotion (1 statement), the approvals suspended (3),
-    // the newly suspended steps announced (3).
-    assert!(beats >= 7, "{beats}");
+    // Per approval (2): its suspension (`dispatch.rs` approval row) and its
+    // announcement (`settlement/mod.rs` on_suspended pass).
+    assert_beats_per_item(one, three, 2, 2);
     Ok(())
 }
 
-/// T18b: an advance that reconciles several descendants beats once per
-/// descendant.
-#[tokio::test]
-async fn beats_per_descendant_reconciled() -> Result<()> {
-    let app = app_with(true).await?;
-    let parent = execute(&app, "three-task-steps").await?;
+/// The beats of a reconcile of a fresh `task` job whose children (one per
+/// step in `steps`) all finished without their terminal handling.
+async fn reconcile_beats(app: &App, task: &str, steps: &[&str]) -> Result<u64> {
+    let parent = execute(app, task).await?;
     let kids = children(&app.pool, parent).await?;
-    assert_eq!(kids.len(), 3);
-    // Each child finished, but nobody ran its terminal handling yet.
+    assert_eq!(kids.len(), steps.len());
     for kid in &kids {
         JobStepRepo::mark_completed(&app.pool, kid.job_id, "work", Some(json!({}))).await?;
         sqlx::query("UPDATE job SET status = 'completed', completed_at = NOW() WHERE job_id = $1")
@@ -3400,11 +3543,106 @@ async fn beats_per_descendant_reconciled() -> Result<()> {
         Ok(())
     })
     .await?;
-    for name in ["a", "b", "c"] {
+    for name in steps {
         assert_eq!(step(&app.pool, parent, name).await?.status, "completed");
     }
-    // At least one per descendant (each propagation re-enters the walk).
-    assert!(beats >= 3, "{beats}");
+    Ok(beats)
+}
+
+/// T18b: an advance that reconciles several descendants beats once per
+/// descendant (1 vs 3).
+#[tokio::test]
+async fn beats_per_descendant_reconciled() -> Result<()> {
+    let app = app_with(true).await?;
+    let one = reconcile_beats(&app, "plain", &["run"]).await?;
+    let three = reconcile_beats(&app, "three-task-steps", &["a", "b", "c"]).await?;
+    // Per descendant (5): the advance that its propagation runs (a dispatch
+    // round, a deferred pass, a task pass) and at least two walk steps
+    // (`settlement/mod.rs` reconcile: each propagation's advance walks the
+    // remaining descendants again, so 3 descendants take 3 + 2 + 1 steps).
+    assert_beats_per_item(one, three, 2, 5);
+    Ok(())
+}
+
+/// T18b (spec § 4.6): the cascade's plan renders each `when` once per row
+/// (a `vals` filter can wait on an external process), and beats once per
+/// render: 2 vs 4 conditional steps that one cascade promotes.
+#[tokio::test]
+async fn beats_per_when_rendered_by_the_cascade() -> Result<()> {
+    let app = app_with(true).await?;
+    let (_, two) = beats_after_first(&app, "when2").await?;
+    let (job_id, four) = beats_after_first(&app, "when4").await?;
+    for c in ["c1", "c2", "c3", "c4"] {
+        assert_eq!(step(&app.pool, job_id, c).await?.status, "ready");
+    }
+    // Per row (1): its `when` render (`cascade.rs` promote phase); the
+    // promotion is one statement for all rows.
+    assert_beats_per_item(two, four, 2, 1);
+    Ok(())
+}
+
+/// T18b (spec § 4.6): the cascade's plan renders each loop's `when` and
+/// `for_each` once per placeholder, and beats once per render: 1 vs 3
+/// conditional loops that one cascade expands.
+#[tokio::test]
+async fn beats_per_loop_rendered_by_the_cascade() -> Result<()> {
+    let app = app_with(true).await?;
+    let (_, one) = beats_after_first(&app, "loops1").await?;
+    let (job_id, three) = beats_after_first(&app, "loops3").await?;
+    for l in ["l1", "l2", "l3"] {
+        assert_eq!(step(&app.pool, job_id, l).await?.status, "running");
+    }
+    // Per loop (4): its `when` render and its `for_each` render
+    // (`cascade.rs` placeholder phase), its expansion (`cascade.rs` apply,
+    // one change) and its insert statement.
+    assert_beats_per_item(one, three, 2, 4);
+    Ok(())
+}
+
+/// The beats of `cascade::apply` of two skips of `gates-after-work`'s `g1`
+/// and `g2`, with `reasons`.
+async fn skip_apply_beats(
+    app: &App,
+    reasons: [stroem_server::cascade::SkipReason; 2],
+) -> Result<u64> {
+    use stroem_server::cascade::{Change, Plan};
+    let job_id = execute(app, "gates-after-work").await?;
+    let plan = Plan {
+        changes: vec![
+            Change::Skip {
+                step: "g1".into(),
+                reason: reasons[0],
+            },
+            Change::Skip {
+                step: "g2".into(),
+                reason: reasons[1],
+            },
+        ],
+    };
+    let mut tx = app.pool.begin().await?;
+    let beats = beats_of(async {
+        stroem_server::cascade::apply(&mut tx, job_id, &plan).await?;
+        Ok(())
+    })
+    .await?;
+    tx.commit().await?;
+    for g in ["g1", "g2"] {
+        assert_eq!(step(&app.pool, job_id, g).await?.status, "skipped");
+    }
+    Ok(beats)
+}
+
+/// T18b (spec § 4.6): the cascade applies a run of skips as one statement
+/// per skip reason, and beats once per statement: two skips with one reason
+/// vs two reasons.
+#[tokio::test]
+async fn beats_per_skip_statement_of_the_cascade() -> Result<()> {
+    use stroem_server::cascade::SkipReason;
+    let app = app_with(true).await?;
+    let one = skip_apply_beats(&app, [SkipReason::Condition, SkipReason::Condition]).await?;
+    let two = skip_apply_beats(&app, [SkipReason::Condition, SkipReason::Unreachable]).await?;
+    // Per statement (1): the skip bucket (`cascade.rs` apply).
+    assert_beats_per_item(one, two, 1, 1);
     Ok(())
 }
 
@@ -3522,8 +3760,10 @@ async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
 /// T27 (leader warning): a leader tick whose legacy scan fails (the
 /// database unreachable) runs no tick, so a due legacy row is not
 /// dispatched before a scan has named it; the next leader tick scans, warns
-/// about the row, and only then dispatches it. A scan that succeeded is not
-/// repeated in the process.
+/// about the row, and only then dispatches it. The retry child settles at
+/// its creation, so the row is no longer live after the dispatch: a scan
+/// after the tick would not name it. A scan that succeeded is not repeated
+/// in the process.
 #[tokio::test]
 async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
     let app = app_with(true).await?;
@@ -3533,6 +3773,18 @@ async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
         .bind(legacy)
         .execute(&app.pool)
         .await?;
+    // The next child skips its only step, so it completes at its creation.
+    let from = "\n  child:\n    flow:\n      work:\n        action: work\n";
+    let to =
+        "\n  child:\n    flow:\n      work:\n        action: work\n        when: \"{{ false }}\"\n";
+    assert_eq!(WORKSPACE.matches(from).count(), 1);
+    app.state
+        .workspaces
+        .replace_config_for_test(
+            "default",
+            serde_yaml::from_str(&WORKSPACE.replacen(from, to, 1))?,
+        )
+        .await;
 
     let mut unreachable = app.state.clone();
     unreachable.pool = sqlx::postgres::PgPoolOptions::new()
@@ -3548,17 +3800,25 @@ async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
     );
     assert!(!ls.legacy_checked, "a failed scan is not a check");
     assert!(legacy_warnings(&captured).is_empty());
+    assert_eq!(
+        children(&app.pool, legacy).await?.len(),
+        1,
+        "not dispatched"
+    );
 
     let ran = stroem_server::retry_wake::leader_tick(&app.state, &mut ls).await?;
     assert_eq!(ran, Some(1), "the scan, then the tick");
     assert!(ls.legacy_checked);
+    let kids = children(&app.pool, legacy).await?;
+    assert_eq!(kids.len(), 2, "dispatched");
+    assert_eq!(kids[1].status, "completed", "settled at its creation");
+    assert_eq!(step(&app.pool, legacy, "run").await?.status, "completed");
     let warnings = legacy_warnings(&captured);
-    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(warnings.len(), 1, "named before the dispatch: {warnings:?}");
     assert!(
         warnings[0].contains(&format!("job_id={legacy}")),
         "{warnings:?}"
     );
-    assert_eq!(children(&app.pool, legacy).await?.len(), 2, "dispatched");
 
     stroem_server::retry_wake::leader_tick(&app.state, &mut ls).await?;
     assert_eq!(legacy_warnings(&captured).len(), 1, "once per process");
@@ -3754,24 +4014,26 @@ async fn a_transient_pin_error_leaves_the_row_due_and_the_tick_goes_on() -> Resu
     Ok(())
 }
 
-/// T18b: deferred resolution beats once per deferred row.
+/// T18b: an advance that resolves deferred rows beats once per deferred row
+/// (1 vs 3 rows).
 #[tokio::test]
 async fn beats_per_deferred_row_resolved() -> Result<()> {
     let fx = tr_fixture(true).await?;
-    let job_id = execute_etl(&fx.router, "retry-deferred-later").await?;
-    assert_eq!(
-        step(&fx.pool, job_id, "call").await?.action_type,
-        "deferred"
-    );
-    JobRepo::mark_running_if_pending_server(&fx.pool, job_id).await?;
-    JobStepRepo::mark_completed(&fx.pool, job_id, "first", Some(json!({}))).await?;
-    let settlement = fx.state.settlement();
-    let beats = beats_of(settlement.step_settled(job_id, "first")).await?;
-    let call = step(&fx.pool, job_id, "call").await?;
-    assert_eq!(call.status, "running", "{:?}", call.error_message);
-    // The deferred row resolved (1) on top of the 4 beats of the rest of
-    // this advance (cascade changes, dispatch, the child's flow step).
-    assert!(beats >= 5, "{beats}");
+    let mut beats = Vec::new();
+    for (task, rows) in [("one-deferred", 1), ("three-deferred", 3)] {
+        let job_id = execute_etl(&fx.router, task).await?;
+        JobRepo::mark_running_if_pending_server(&fx.pool, job_id).await?;
+        JobStepRepo::mark_completed(&fx.pool, job_id, "first", Some(json!({}))).await?;
+        let settlement = fx.state.settlement();
+        beats.push(beats_of(settlement.step_settled(job_id, "first")).await?);
+        assert_eq!(children(&fx.pool, job_id).await?.len(), rows, "{task}");
+    }
+    // Per row (12): its resolution (`deferred.rs` row, pin load, commit
+    // selection, row build, memo write), its dispatch (`dispatch.rs` task
+    // row), its child's creation (two flow steps, one insert statement) and
+    // the child's initialisation (a dispatch round, a deferred pass, a task
+    // pass).
+    assert_beats_per_item(beats[0], beats[1], 2, 12);
     Ok(())
 }
 
@@ -3829,9 +4091,8 @@ async fn deferred_pass_beats(
     Ok(beats - idle)
 }
 
-/// T18b: deferred resolution beats once per row: three rows with the same
-/// work each give three times the beats of one row (a beat per batch would
-/// give fewer).
+/// T18b: one deferred-resolution pass beats once per row for each unit of
+/// its work (1 vs 3 rows with the same work).
 #[tokio::test]
 async fn deferred_resolution_beats_scale_with_the_rows() -> Result<()> {
     let fx = tr_fixture(true).await?;
@@ -3839,22 +4100,22 @@ async fn deferred_resolution_beats_scale_with_the_rows() -> Result<()> {
     let memo = [("etl", "release/2.3", release.as_str())];
     let one = deferred_pass_beats(&fx, "one-deferred", &memo).await?;
     let three = deferred_pass_beats(&fx, "three-deferred", &memo).await?;
-    assert!(one >= 1, "{one}");
-    assert!(three >= 3 * one, "one row: {one}, three rows: {three}");
+    // Per row (5): the row (`deferred.rs` row), its pin load
+    // (`ref_secret_set`), its commit selection, its row build, its memo
+    // write.
+    assert_beats_per_item(one, three, 2, 5);
     Ok(())
 }
 
-/// T18b (spec § 4.6): deferred resolution beats once per row even when a
-/// row does no work of its own: another resolver holds every row's lease,
-/// so each row is skipped before any pin load or memo write.
-#[tokio::test]
-async fn deferred_resolution_beats_per_row_whose_lease_is_held() -> Result<()> {
-    let fx = tr_fixture(true).await?;
-    let job_id = execute_etl(&fx.router, "three-deferred").await?;
+/// The beats of one deferred-resolution pass of a fresh `task` job whose
+/// deferred rows (promoted after `first` completed) another resolver holds
+/// the leases of.
+async fn held_lease_pass_beats(fx: &PinnedFixture, task_name: &str, rows: usize) -> Result<u64> {
+    let job_id = execute_etl(&fx.router, task_name).await?;
     JobRepo::mark_running_if_pending_server(&fx.pool, job_id).await?;
     JobStepRepo::mark_completed(&fx.pool, job_id, "first", Some(json!({}))).await?;
     let cfg = fx.state.workspaces.get_config("etl").await.expect("etl");
-    let task = cfg.tasks.get("three-deferred").expect("task").clone();
+    let task = cfg.tasks.get(task_name).expect("task").clone();
     let snapshots = stroem_server::render_context::Snapshots::default();
     stroem_server::cascade::execute(&fx.pool, job_id, &task, Some(&cfg), &snapshots).await?;
     let deferred: Vec<String> = JobStepRepo::get_steps_for_job(&fx.pool, job_id)
@@ -3863,7 +4124,7 @@ async fn deferred_resolution_beats_per_row_whose_lease_is_held() -> Result<()> {
         .filter(|s| s.action_type == "deferred" && s.status == "ready")
         .map(|s| s.step_name)
         .collect();
-    assert_eq!(deferred.len(), 3);
+    assert_eq!(deferred.len(), rows);
     // Another resolver's leases, for an hour.
     let other = Uuid::new_v4();
     for name in &deferred {
@@ -3890,15 +4151,25 @@ async fn deferred_resolution_beats_per_row_whose_lease_is_held() -> Result<()> {
             "{name}: left to the lease holder"
         );
     }
-    // The pass's own beat plus one per row (3).
-    let (pass, rows) = (1, 3);
-    assert!(beats >= pass + rows, "{beats}");
+    Ok(beats)
+}
+
+/// T18b (spec § 4.6): deferred resolution beats once per row even when a
+/// row does no work of its own: another resolver holds every row's lease,
+/// so each row is skipped before any pin load or memo write (1 vs 3 rows).
+#[tokio::test]
+async fn deferred_resolution_beats_per_row_whose_lease_is_held() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let one = held_lease_pass_beats(&fx, "one-deferred", 1).await?;
+    let three = held_lease_pass_beats(&fx, "three-deferred", 3).await?;
+    // Per row (1): the row only (`deferred.rs` row).
+    assert_beats_per_item(one, three, 2, 1);
     Ok(())
 }
 
 /// T18b: deferred resolution beats once per pin it loads (the ref secret
 /// set of each row reads every commit of the job's pin memo) and once per
-/// memo entry it writes back.
+/// memo entry it writes back (1 vs 3 pins).
 #[tokio::test]
 async fn deferred_resolution_beats_scale_with_the_pins() -> Result<()> {
     let fx = tr_fixture(true).await?;
@@ -3911,9 +4182,8 @@ async fn deferred_resolution_beats_scale_with_the_pins() -> Result<()> {
     ];
     let one = deferred_pass_beats(&fx, "one-deferred", &release).await?;
     let three = deferred_pass_beats(&fx, "one-deferred", &three_pins).await?;
-    // Two more pins: two more loads (the secret set) and two more memo
-    // writes.
-    assert!(three >= one + 4, "one pin: {one}, three pins: {three}");
+    // Per pin (2): its load (`ref_secret_set`) and its memo write.
+    assert_beats_per_item(one, three, 2, 2);
     Ok(())
 }
 

@@ -96,14 +96,12 @@ pub async fn leader_tick(state: &AppState, ls: &mut LoopState) -> Result<Option<
     tick(state, &mut ls.cursor).await.map(Some)
 }
 
-/// The warning for a legacy row (spec § 5).
+/// The warning for a legacy row (spec § 5). It names the action only: the
+/// outcome of a legacy row depends on what this and other replicas do with
+/// it, and the recovery guide states the one guarantee (§ 4.1).
 const LEGACY_ROW_WARNING: &str = "legacy task step row (retry_attempt > 0, no input template): \
-     the rollout precondition of task step retry is not met; let the job finish or cancel it. \
-     A type: task row: its unstamped children are stale (their results change nothing); \
-     if this release dispatches the step (a ready row), its new child job settles it, \
-     completed or failed; otherwise it fails at its own step timeout, without retry. \
-     A for_each placeholder has no such fallback (it is never dispatched or timed out): \
-     it waits until the job is cancelled";
+     the rollout precondition of task step retry is not met; let the job finish or cancel it \
+     (see the recovery guide, \"Upgrade and turn it on\")";
 
 /// The loop's legacy-row check at a leader tick: [`warn_legacy_rows`]
 /// until one scan succeeds (`checked`), so once per process. Returns the
@@ -200,17 +198,19 @@ pub async fn tick_bounded(
 mod tests {
     use super::*;
 
-    /// A legacy row is a `type: task` row OR a `for_each` placeholder; the
-    /// warning names what the operator must do for each (spec § 4.1).
+    /// The warning names the action and the guide, and predicts no outcome
+    /// (spec § 5; the guide keeps the § 4.1 guarantee).
     #[test]
-    fn the_legacy_warning_covers_task_rows_and_placeholders() {
+    fn the_legacy_warning_names_the_action_and_no_outcome() {
+        assert!(LEGACY_ROW_WARNING.contains("rollout precondition of task step retry is not met"));
         assert!(LEGACY_ROW_WARNING.contains("let the job finish or cancel it"));
-        // A task row: both outcomes of spec § 4.1.
-        assert!(LEGACY_ROW_WARNING.contains("if this release dispatches the step"));
-        assert!(LEGACY_ROW_WARNING.contains("its new child job settles it"));
-        assert!(LEGACY_ROW_WARNING.contains("otherwise it fails at its own step timeout"));
-        assert!(LEGACY_ROW_WARNING.contains("for_each placeholder"));
-        assert!(LEGACY_ROW_WARNING.contains("until the job is cancelled"));
+        assert!(LEGACY_ROW_WARNING.contains("Upgrade and turn it on"));
+        for prediction in ["timeout", "settles", "completed", "failed", "waits"] {
+            assert!(
+                !LEGACY_ROW_WARNING.contains(prediction),
+                "no outcome prediction: {prediction}"
+            );
+        }
     }
 
     #[tokio::test]
