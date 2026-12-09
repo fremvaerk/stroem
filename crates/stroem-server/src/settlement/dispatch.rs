@@ -99,7 +99,7 @@ async fn fail_task_step(
     snapshots: &Snapshots,
     extra_secret_values: &[String],
     persist_override: Option<&str>,
-    expected: Option<(StepStatus, TaskPinCols<'_>)>,
+    expected: Option<(StepStatus, TaskPinCols<'_>, i32)>,
 ) -> Result<bool> {
     // Two of the callers pass a Tera render error (task-step input, approval
     // message). Tera's own text quotes the offending value, so a template
@@ -122,9 +122,17 @@ async fn fail_task_step(
     // or stamped it — writes nothing and does not re-cascade.
     let persisted = persist_override.unwrap_or(&scrubbed);
     let applied = match expected {
-        Some((status, task_pin)) => {
-            JobStepRepo::fail_task_dispatch(pool, job_id, step_name, persisted, status, task_pin)
-                .await?
+        Some((status, task_pin, observed_attempt)) => {
+            JobStepRepo::fail_task_dispatch(
+                pool,
+                job_id,
+                step_name,
+                persisted,
+                status,
+                task_pin,
+                observed_attempt,
+            )
+            .await?
         }
         None => {
             JobStepRepo::mark_failed(pool, job_id, step_name, persisted).await?;
@@ -381,6 +389,7 @@ async fn resolve_templated_task_ref(
         &target.owner,
         &pin.git_ref,
         &pin.commit,
+        step.retry_attempt,
     )
     .await?
     {
@@ -456,6 +465,7 @@ async fn no_ref_task(
         &resolved.workspace,
         &pin.git_ref,
         &pin.commit,
+        step.retry_attempt,
     )
     .await?
     {
@@ -527,7 +537,11 @@ async fn handle_task_steps_pass(
                 snapshots,
                 &[],
                 None,
-                Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                Some((
+                    StepStatus::Ready,
+                    stamp_cols(&task_stamp),
+                    step.retry_attempt,
+                )),
             )
             .await?;
             continue;
@@ -551,7 +565,11 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &[],
                         None,
-                        Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                        Some((
+                            StepStatus::Ready,
+                            stamp_cols(&task_stamp),
+                            step.retry_attempt,
+                        )),
                     )
                     .await?;
                     continue;
@@ -575,7 +593,11 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &[],
                         None,
-                        Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                        Some((
+                            StepStatus::Ready,
+                            stamp_cols(&task_stamp),
+                            step.retry_attempt,
+                        )),
                     )
                     .await?;
                     continue;
@@ -639,7 +661,11 @@ async fn handle_task_steps_pass(
                             snapshots,
                             &scrub,
                             withheld.as_deref(),
-                            Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                            Some((
+                                StepStatus::Ready,
+                                stamp_cols(&task_stamp),
+                                step.retry_attempt,
+                            )),
                         )
                         .await?;
                         continue;
@@ -668,7 +694,11 @@ async fn handle_task_steps_pass(
                     snapshots,
                     &scrub,
                     None,
-                    Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                    Some((
+                        StepStatus::Ready,
+                        stamp_cols(&task_stamp),
+                        step.retry_attempt,
+                    )),
                 )
                 .await?;
                 continue;
@@ -720,7 +750,11 @@ async fn handle_task_steps_pass(
                                 snapshots,
                                 &scrub,
                                 None,
-                                Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                                Some((
+                                    StepStatus::Ready,
+                                    stamp_cols(&task_stamp),
+                                    step.retry_attempt,
+                                )),
                             )
                             .await?;
                             continue;
@@ -754,7 +788,11 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &scrub,
                         None,
-                        Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                        Some((
+                            StepStatus::Ready,
+                            stamp_cols(&task_stamp),
+                            step.retry_attempt,
+                        )),
                     )
                     .await?;
                     continue;
@@ -806,7 +844,11 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &scrub,
                         persist_override.as_deref(),
-                        Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                        Some((
+                            StepStatus::Ready,
+                            stamp_cols(&task_stamp),
+                            step.retry_attempt,
+                        )),
                     )
                     .await?;
                     continue;
@@ -870,7 +912,11 @@ async fn handle_task_steps_pass(
                     snapshots,
                     &scrub,
                     persist_override.as_deref(),
-                    Some((StepStatus::Ready, stamp_cols(&task_stamp))),
+                    Some((
+                        StepStatus::Ready,
+                        stamp_cols(&task_stamp),
+                        step.retry_attempt,
+                    )),
                 )
                 .await?;
                 continue;
@@ -1004,7 +1050,11 @@ async fn handle_task_steps_pass(
                     snapshots,
                     &scrub,
                     persist_override.as_deref(),
-                    Some((StepStatus::Running, stamp_cols(&task_stamp))),
+                    Some((
+                        StepStatus::Running,
+                        stamp_cols(&task_stamp),
+                        step.retry_attempt,
+                    )),
                 )
                 .await?;
             }

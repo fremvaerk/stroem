@@ -13,6 +13,16 @@ macro_rules! step_columns {
     };
 }
 
+/// The **due** rule of a `type: task` dispatch (spec 2026-12-09 § 4.2): a
+/// row at attempt 0 is always due (its `retry_at` can only come from a
+/// task-level retry job's delay, which task rows do not honour); a retried
+/// row is due once its deadline has passed, on the database clock.
+macro_rules! task_due {
+    () => {
+        "(retry_attempt = 0 OR retry_at IS NULL OR retry_at <= clock_timestamp())"
+    };
+}
+
 /// Job step row from database
 #[derive(Debug, Clone, Default, sqlx::FromRow)]
 pub struct JobStepRow {
@@ -839,6 +849,54 @@ impl JobStepRepo {
         Ok(r.rows_affected() == 1)
     }
 
+    /// The dispatch claim of a `type: task` step inside the child's creation
+    /// transaction (spec 2026-12-09 § 4.2), before the child's `INSERT`:
+    ///
+    /// 1. the parent job `FOR SHARE`; not `pending`/`running` → `false`;
+    /// 2. `ready` → `running` with `started_at = clock_timestamp()` (not the
+    ///    transaction's start: a claim that waited on the parent lock must not
+    ///    start its step timeout early) and `input = display_input`, only
+    ///    while the task stamp is `task_pin`, the row is at
+    ///    `observed_attempt` and it is due.
+    ///
+    /// `false` = lost: the caller rolls back and creates nothing.
+    pub async fn claim_task_dispatch_tx(
+        conn: &mut sqlx::PgConnection,
+        job_id: Uuid,
+        step_name: &str,
+        task_pin: Option<(&str, &str, &str)>,
+        observed_attempt: i32,
+        display_input: &JsonValue,
+    ) -> Result<bool> {
+        if !Self::lock_live_parent(&mut *conn, job_id).await? {
+            return Ok(false);
+        }
+        let (workspace, git_ref, commit) = match task_pin {
+            Some((w, r, c)) => (Some(w), Some(r), Some(c)),
+            None => (None, None, None),
+        };
+        let r = sqlx::query(concat!(
+            "UPDATE job_step SET status = 'running', started_at = clock_timestamp(), input = $6 \
+             WHERE job_id = $1 AND step_name = $2 AND status = 'ready' \
+               AND task_workspace IS NOT DISTINCT FROM $3 \
+               AND task_ref IS NOT DISTINCT FROM $4 \
+               AND task_revision IS NOT DISTINCT FROM $5 \
+               AND retry_attempt = $7 AND ",
+            task_due!()
+        ))
+        .bind(job_id)
+        .bind(step_name)
+        .bind(workspace)
+        .bind(git_ref)
+        .bind(commit)
+        .bind(display_input)
+        .bind(observed_attempt)
+        .execute(&mut *conn)
+        .await
+        .context("claim task step for dispatch")?;
+        Ok(r.rows_affected() == 1)
+    }
+
     /// Cancel running server-managed steps (for_each placeholders, type:task steps).
     /// These have no worker to kill — just transition from running to cancelled.
     pub async fn cancel_server_managed_steps(pool: &PgPool, job_id: Uuid) -> Result<u64> {
@@ -959,6 +1017,10 @@ impl JobStepRepo {
     /// Returns whether it wrote. Dispatch passes `Ready` before its claim and
     /// `Running` after it, so a dispatcher that lost the claim, or that
     /// resolved before another one stamped a pin, cannot fail the step.
+    /// It also writes only at `observed_attempt`, while the row is due, and
+    /// while the parent job is live (spec 2026-12-09 § 4.2): a dispatcher
+    /// that stalled while the row moved on, or lost its parent to a cancel,
+    /// writes nothing.
     pub async fn fail_task_dispatch(
         pool: &PgPool,
         job_id: Uuid,
@@ -966,18 +1028,26 @@ impl JobStepRepo {
         error: &str,
         expected: StepStatus,
         task_pin: Option<(&str, &str, &str)>,
+        observed_attempt: i32,
     ) -> Result<bool> {
         let (workspace, git_ref, commit) = match task_pin {
             Some((w, r, c)) => (Some(w), Some(r), Some(c)),
             None => (None, None, None),
         };
-        let r = sqlx::query(
+        let mut tx = pool.begin().await.context("begin fail_task_dispatch")?;
+        if !Self::lock_live_parent(&mut tx, job_id).await? {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        let r = sqlx::query(concat!(
             "UPDATE job_step SET status = 'failed', error_message = $1, completed_at = NOW() \
              WHERE job_id = $2 AND step_name = $3 AND status = $4 \
                AND task_workspace IS NOT DISTINCT FROM $5 \
                AND task_ref IS NOT DISTINCT FROM $6 \
-               AND task_revision IS NOT DISTINCT FROM $7",
-        )
+               AND task_revision IS NOT DISTINCT FROM $7 \
+               AND retry_attempt = $8 AND ",
+            task_due!()
+        ))
         .bind(error)
         .bind(job_id)
         .bind(step_name)
@@ -985,10 +1055,26 @@ impl JobStepRepo {
         .bind(workspace)
         .bind(git_ref)
         .bind(commit)
-        .execute(pool)
+        .bind(observed_attempt)
+        .execute(&mut *tx)
         .await
         .context("Failed to mark step as failed")?;
+        tx.commit().await.context("commit fail_task_dispatch")?;
         Ok(r.rows_affected() == 1)
+    }
+
+    /// Lock the parent job `FOR SHARE` in `conn`'s transaction and report
+    /// whether it is live (`pending`/`running`). Every task-dispatch write
+    /// takes it first (lock order parent job → parent step → child job,
+    /// spec 2026-12-09 § 4.2), so it serialises with `JobRepo::cancel`.
+    async fn lock_live_parent(conn: &mut sqlx::PgConnection, job_id: Uuid) -> Result<bool> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM job WHERE job_id = $1 FOR SHARE")
+                .bind(job_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .context("lock parent job for task dispatch")?;
+        Ok(matches!(status.as_deref(), Some("pending" | "running")))
     }
 
     /// Record a step failure and decide its retry in ONE transaction, so a row
@@ -1540,19 +1626,29 @@ impl JobStepRepo {
         workspace: &str,
         git_ref: &str,
         commit: &str,
+        observed_attempt: i32,
     ) -> Result<bool> {
-        let r = sqlx::query(
+        let mut tx = pool.begin().await.context("begin stamp_task_pin")?;
+        if !Self::lock_live_parent(&mut tx, job_id).await? {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        let r = sqlx::query(concat!(
             "UPDATE job_step SET task_workspace = $3, task_ref = $4, task_revision = $5 \
-             WHERE job_id = $1 AND step_name = $2 AND status = 'ready' AND task_ref IS NULL",
-        )
+             WHERE job_id = $1 AND step_name = $2 AND status = 'ready' AND task_ref IS NULL \
+               AND retry_attempt = $6 AND ",
+            task_due!()
+        ))
         .bind(job_id)
         .bind(step_name)
         .bind(workspace)
         .bind(git_ref)
         .bind(commit)
-        .execute(pool)
+        .bind(observed_attempt)
+        .execute(&mut *tx)
         .await
         .context("stamp task pin")?;
+        tx.commit().await.context("commit stamp_task_pin")?;
         Ok(r.rows_affected() == 1)
     }
 

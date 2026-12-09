@@ -417,8 +417,8 @@ async fn stamp_task_pin_only_stamps_a_ready_unstamped_step() -> Result<()> {
     task_step.required_ability = String::new();
     task_step.ref_template = None;
     JobStepRepo::create_steps(&pool, &[task_step]).await?;
-    assert!(JobStepRepo::stamp_task_pin(&pool, job_id, "call", "etl", "release/2.3", C1).await?);
-    assert!(!JobStepRepo::stamp_task_pin(&pool, job_id, "call", "etl", "main", C2).await?);
+    assert!(JobStepRepo::stamp_task_pin(&pool, job_id, "call", "etl", "release/2.3", C1, 0).await?);
+    assert!(!JobStepRepo::stamp_task_pin(&pool, job_id, "call", "etl", "main", C2, 0).await?);
     let row = JobStepRepo::get_step(&pool, job_id, "call").await?.unwrap();
     assert_eq!(
         (
@@ -474,7 +474,9 @@ async fn claim_task_dispatch_has_one_winner_for_the_stamp_it_resolved_with() -> 
 
     // Another dispatcher stamped a pin: an unstamped claim and a claim for
     // another stamp lose; the stamp's own claim wins once.
-    assert!(JobStepRepo::stamp_task_pin(&pool, job_id, "pinned", "etl", "release/2.3", C1).await?);
+    assert!(
+        JobStepRepo::stamp_task_pin(&pool, job_id, "pinned", "etl", "release/2.3", C1, 0).await?
+    );
     assert!(!JobStepRepo::claim_task_dispatch(&pool, job_id, "pinned", None).await?);
     assert!(
         !JobStepRepo::claim_task_dispatch(
@@ -509,7 +511,7 @@ async fn claim_task_dispatch_has_one_winner_for_the_stamp_it_resolved_with() -> 
         .await?
     );
     // A claimed step can no longer be stamped.
-    assert!(!JobStepRepo::stamp_task_pin(&pool, job_id, "plain", "etl", "main", C2).await?);
+    assert!(!JobStepRepo::stamp_task_pin(&pool, job_id, "plain", "etl", "main", C2, 0).await?);
     Ok(())
 }
 
@@ -525,15 +527,31 @@ async fn fail_task_dispatch_writes_only_the_row_the_dispatcher_resolved() -> Res
     ready_task_step(&pool, job_id, "call").await?;
     assert!(JobStepRepo::claim_task_dispatch(&pool, job_id, "call", None).await?);
     assert!(
-        !JobStepRepo::fail_task_dispatch(&pool, job_id, "call", "stale", StepStatus::Ready, None)
-            .await?
+        !JobStepRepo::fail_task_dispatch(
+            &pool,
+            job_id,
+            "call",
+            "stale",
+            StepStatus::Ready,
+            None,
+            0
+        )
+        .await?
     );
     let row = JobStepRepo::get_step(&pool, job_id, "call").await?.unwrap();
     assert_eq!(row.status, "running");
     assert_eq!(row.error_message, None);
     assert!(
-        JobStepRepo::fail_task_dispatch(&pool, job_id, "call", "boom", StepStatus::Running, None)
-            .await?
+        JobStepRepo::fail_task_dispatch(
+            &pool,
+            job_id,
+            "call",
+            "boom",
+            StepStatus::Running,
+            None,
+            0
+        )
+        .await?
     );
     let row = JobStepRepo::get_step(&pool, job_id, "call").await?.unwrap();
     assert_eq!(row.status, "failed");
@@ -542,7 +560,9 @@ async fn fail_task_dispatch_writes_only_the_row_the_dispatcher_resolved() -> Res
     // An unstamped failure loses once another dispatcher stamped a pin; the
     // stamp's own failure writes.
     ready_task_step(&pool, job_id, "stamped").await?;
-    assert!(JobStepRepo::stamp_task_pin(&pool, job_id, "stamped", "etl", "release/2.3", C1).await?);
+    assert!(
+        JobStepRepo::stamp_task_pin(&pool, job_id, "stamped", "etl", "release/2.3", C1, 0).await?
+    );
     assert!(
         !JobStepRepo::fail_task_dispatch(
             &pool,
@@ -550,14 +570,15 @@ async fn fail_task_dispatch_writes_only_the_row_the_dispatcher_resolved() -> Res
             "stamped",
             "stale",
             StepStatus::Ready,
-            None
+            None,
+            0
         )
         .await?
     );
     assert_eq!(step_status(&pool, job_id, "stamped").await, "ready");
     let pin = Some(("etl", "release/2.3", C1));
     assert!(
-        JobStepRepo::fail_task_dispatch(&pool, job_id, "stamped", "bad", StepStatus::Ready, pin)
+        JobStepRepo::fail_task_dispatch(&pool, job_id, "stamped", "bad", StepStatus::Ready, pin, 0)
             .await?
     );
     assert_eq!(step_status(&pool, job_id, "stamped").await, "failed");
@@ -565,7 +586,7 @@ async fn fail_task_dispatch_writes_only_the_row_the_dispatcher_resolved() -> Res
     // A ready step fails from `ready`, and then a claim loses.
     ready_task_step(&pool, job_id, "early").await?;
     assert!(
-        JobStepRepo::fail_task_dispatch(&pool, job_id, "early", "bad", StepStatus::Ready, None)
+        JobStepRepo::fail_task_dispatch(&pool, job_id, "early", "bad", StepStatus::Ready, None, 0)
             .await?
     );
     assert!(!JobStepRepo::claim_task_dispatch(&pool, job_id, "early", None).await?);

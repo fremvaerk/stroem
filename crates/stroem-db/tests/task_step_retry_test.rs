@@ -4,6 +4,7 @@
 use anyhow::Result;
 use serde_json::json;
 use sqlx::PgPool;
+use stroem_common::models::job::StepStatus;
 use stroem_db::{FailOutcome, JobRepo, JobStepRepo, NewJobStep, TaskFailCause, TaskFailure};
 use uuid::Uuid;
 
@@ -521,5 +522,219 @@ async fn t5_unstamped_child_settles_only_a_row_at_attempt_0() -> Result<()> {
 
     assert!(JobStepRepo::mark_completed_if_running(&pool, job, "zero", None, 0).await?);
     assert!(!JobStepRepo::mark_completed_if_running(&pool, job, "one", None, 0).await?);
+    Ok(())
+}
+
+// ─── T3 / T4: dispatch writes check the observed attempt ──────────────
+
+/// The row at `attempt`, `ready`, with `retry_at` `secs` from now (`None`
+/// = no deadline).
+async fn set_ready(
+    pool: &PgPool,
+    job_id: Uuid,
+    step: &str,
+    attempt: i32,
+    retry_in_secs: Option<i64>,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE job_step SET status = 'ready', retry_attempt = $3, \
+                retry_at = CASE WHEN $4::bigint IS NULL THEN NULL \
+                                ELSE clock_timestamp() + make_interval(secs => $4::double precision) END \
+         WHERE job_id = $1 AND step_name = $2",
+    )
+    .bind(job_id)
+    .bind(step)
+    .bind(attempt)
+    .bind(retry_in_secs)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn set_job_status(pool: &PgPool, job_id: Uuid, status: &str) -> Result<()> {
+    sqlx::query("UPDATE job SET status = $2 WHERE job_id = $1")
+        .bind(job_id)
+        .bind(status)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn t4_fail_task_dispatch_writes_nothing_with_an_earlier_observed_attempt() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_ready(&pool, job, "run", 1, Some(-1)).await?;
+
+    let w = JobStepRepo::fail_task_dispatch(&pool, job, "run", "boom", StepStatus::Ready, None, 0)
+        .await?;
+    assert!(!w);
+    assert_eq!(step_row(&pool, job, "run").await?.status, "ready");
+    assert!(
+        JobStepRepo::fail_task_dispatch(&pool, job, "run", "boom", StepStatus::Ready, None, 1)
+            .await?
+    );
+    assert_eq!(step_row(&pool, job, "run").await?.status, "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn t4_fail_task_dispatch_writes_nothing_before_a_later_deadline() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_ready(&pool, job, "run", 1, Some(600)).await?;
+
+    let w = JobStepRepo::fail_task_dispatch(&pool, job, "run", "boom", StepStatus::Ready, None, 1)
+        .await?;
+    assert!(!w);
+    assert_eq!(step_row(&pool, job, "run").await?.status, "ready");
+    Ok(())
+}
+
+#[tokio::test]
+async fn t4_fail_task_dispatch_writes_nothing_under_a_cancelled_parent() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_job_status(&pool, job, "cancelled").await?;
+
+    let w = JobStepRepo::fail_task_dispatch(&pool, job, "run", "boom", StepStatus::Ready, None, 0)
+        .await?;
+    assert!(!w);
+    assert_eq!(step_row(&pool, job, "run").await?.status, "ready");
+    Ok(())
+}
+
+#[tokio::test]
+async fn t4_stamp_task_pin_checks_attempt_deadline_and_parent() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "early", true, Some(2)),
+            task_step(job, "later", true, Some(2)),
+            task_step(job, "ok", true, Some(2)),
+        ],
+    )
+    .await?;
+    set_ready(&pool, job, "early", 1, Some(-1)).await?;
+    set_ready(&pool, job, "later", 1, Some(600)).await?;
+    set_ready(&pool, job, "ok", 1, Some(-1)).await?;
+    const C: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    assert!(!JobStepRepo::stamp_task_pin(&pool, job, "early", "etl", "main", C, 0).await?);
+    assert!(!JobStepRepo::stamp_task_pin(&pool, job, "later", "etl", "main", C, 1).await?);
+    assert!(JobStepRepo::stamp_task_pin(&pool, job, "ok", "etl", "main", C, 1).await?);
+
+    set_ready(&pool, job, "ok", 1, Some(-1)).await?;
+    sqlx::query("UPDATE job_step SET task_ref = NULL, task_workspace = NULL, task_revision = NULL WHERE job_id = $1")
+        .bind(job)
+        .execute(&pool)
+        .await?;
+    set_job_status(&pool, job, "cancelled").await?;
+    assert!(!JobStepRepo::stamp_task_pin(&pool, job, "ok", "etl", "main", C, 1).await?);
+    Ok(())
+}
+
+/// The claim inside the creation transaction (§ 4.2).
+async fn claim(pool: &PgPool, job: Uuid, step: &str, attempt: i32) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let won = JobStepRepo::claim_task_dispatch_tx(
+        &mut tx,
+        job,
+        step,
+        None,
+        attempt,
+        &json!({"x": "rendered"}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(won)
+}
+
+#[tokio::test]
+async fn t3_claim_is_lost_on_a_future_deadline_another_attempt_or_a_terminal_parent() -> Result<()>
+{
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "later", true, Some(2)),
+            task_step(job, "moved", true, Some(2)),
+        ],
+    )
+    .await?;
+    set_ready(&pool, job, "later", 1, Some(600)).await?;
+    set_ready(&pool, job, "moved", 2, Some(-1)).await?;
+
+    assert!(!claim(&pool, job, "later", 1).await?);
+    assert!(!claim(&pool, job, "moved", 1).await?);
+
+    let job2 = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job2, "run", true, Some(2))]).await?;
+    set_job_status(&pool, job2, "cancelled").await?;
+    assert!(!claim(&pool, job2, "run", 0).await?);
+    assert_eq!(step_row(&pool, job2, "run").await?.status, "ready");
+    Ok(())
+}
+
+#[tokio::test]
+async fn t3_claim_win_writes_running_and_the_display_input() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_ready(&pool, job, "run", 1, Some(-1)).await?;
+
+    assert!(claim(&pool, job, "run", 1).await?);
+    let row = step_row(&pool, job, "run").await?;
+    assert_eq!(row.status, "running");
+    assert_eq!(row.input, Some(json!({"x": "rendered"})));
+    assert_eq!(row.input_template, Some(json!({"x": "{{ input.x }}"})));
+    assert!(!claim(&pool, job, "run", 1).await?, "a second claim loses");
+    Ok(())
+}
+
+/// An attempt-0 row is always due: `create_retry_job`'s delay update can
+/// write a future `retry_at` on it (spec § 4.2, round-10 order).
+#[tokio::test]
+async fn t3_claim_of_an_attempt_0_row_ignores_retry_at() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", false, None)]).await?;
+    set_ready(&pool, job, "run", 0, Some(600)).await?;
+
+    assert!(claim(&pool, job, "run", 0).await?);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t3_claim_started_at_is_after_a_held_parent_lock() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+
+    let mut holder = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM job WHERE job_id = $1 FOR UPDATE")
+        .bind(job)
+        .execute(&mut *holder)
+        .await?;
+    let p2 = pool.clone();
+    let claiming = tokio::spawn(async move { claim(&p2, job, "run", 0).await });
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let released_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *holder)
+        .await?;
+    holder.commit().await?;
+    assert!(claiming.await??);
+
+    let started_at = step_row(&pool, job, "run")
+        .await?
+        .started_at
+        .expect("started");
+    assert!(started_at >= released_at, "{started_at} < {released_at}");
     Ok(())
 }

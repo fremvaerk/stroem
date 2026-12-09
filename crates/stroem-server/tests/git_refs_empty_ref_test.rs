@@ -522,6 +522,7 @@ async fn a_dispatcher_without_a_pin_loses_to_a_stamp() -> Result<()> {
             "etl",
             "release/2.3",
             &fx.commits.etl_release,
+            0,
         )
         .await?
     );
@@ -537,6 +538,7 @@ async fn a_dispatcher_without_a_pin_loses_to_a_stamp() -> Result<()> {
             "a stale failure",
             stroem_common::models::job::StepStatus::Ready,
             None,
+            0,
         )
         .await?,
         "the empty-ref dispatcher's failure"
