@@ -123,6 +123,10 @@ services:
       STROEM__WORKSPACES__REFS__TYPE: git
       STROEM__WORKSPACES__REFS__URL: file:///git/refs-ws.git
       STROEM__WORKSPACES__REFS__REF: main
+      # Task step retry (section 23): the switch on, and a short sweep so
+      # the retry loop wakes the waiting step within seconds.
+      STROEM__TASK_STEP_RETRY: "true"
+      STROEM__RECOVERY__SWEEP_INTERVAL_SECS: "5"
 YAML
 COMPOSE="$COMPOSE -f $REFS_OVERRIDE"
 
@@ -1066,6 +1070,43 @@ grep -q "Input field 'data_file': the file cannot be used" "$FI_DIR/bad.json" \
     || { cat "$FI_DIR/bad.json"; fail "bogus file id error text unexpected"; }
 pass "unknown file id rejected with 400"
 rm -rf "$FI_DIR"
+
+# --- 23. Task step retry: a `type: task` step retries with a new child ---
+# test.task-retry's `call` step has `retry: { max_attempts: 2 }`. Its child
+# fails on the first run (no marker file yet) and passes on the second, so
+# the retry loop (`retry_wake`) creates a second child: the parent completes
+# with two children, attempts 0 and 1 (spec 2026-12-09, T34).
+TR_MARKER="e2e-$(date +%s)-$RANDOM"
+info "Triggering task-retry (retry on a type: task step, marker $TR_MARKER)..."
+EXEC_RESP_TR=$(acurl -X POST "$BASE_URL/api/workspaces/test/tasks/task-retry/execute" \
+    -H "Content-Type: application/json" -d "{\"input\": {\"marker\": \"$TR_MARKER\"}}")
+TR_JOB_ID=$(echo "$EXEC_RESP_TR" | jq -r '.job_id')
+[ -n "$TR_JOB_ID" ] && [ "$TR_JOB_ID" != "null" ] || fail "task-retry execute failed: $EXEC_RESP_TR"
+TR_POLLED=0; TR_STATUS="pending"
+while [ "$TR_STATUS" != "completed" ] && [ "$TR_STATUS" != "failed" ]; do
+    sleep 2; TR_POLLED=$((TR_POLLED + 2))
+    [ "$TR_POLLED" -lt "$MAX_POLL" ] || { acurl "$BASE_URL/api/jobs/$TR_JOB_ID" | jq .; fail "task-retry did not finish"; }
+    TR_DETAIL=$(acurl "$BASE_URL/api/jobs/$TR_JOB_ID"); TR_STATUS=$(echo "$TR_DETAIL" | jq -r '.status'); printf "."
+done; echo ""
+[ "$TR_STATUS" = "completed" ] || { echo "$TR_DETAIL" | jq .; fail "task-retry failed"; }
+pass "task-retry completed after a retry"
+
+TR_STEP=$(echo "$TR_DETAIL" | jq '.steps[] | select(.step_name=="call")')
+[ "$(echo "$TR_STEP" | jq -r '.retry_attempt')" = "1" ] || { echo "$TR_STEP" | jq .; fail "call step retry_attempt is not 1"; }
+[ "$(echo "$TR_STEP" | jq '.retry_history | length')" = "1" ] || { echo "$TR_STEP" | jq .; fail "call step has no retry_history entry"; }
+# child_jobs is newest first: attempt 1 (completed), then attempt 0 (failed).
+TR_CHILDREN=$(echo "$TR_STEP" | jq -c '[.child_jobs[] | {attempt, status}]')
+[ "$TR_CHILDREN" = '[{"attempt":1,"status":"completed"},{"attempt":0,"status":"failed"}]' ] \
+    || { echo "$TR_STEP" | jq .; fail "task-retry children are $TR_CHILDREN"; }
+pass "two child jobs: attempt 0 failed, attempt 1 completed"
+
+TR_FIRST=$(echo "$TR_STEP" | jq -r '.child_jobs[1].id')
+TR_SECOND=$(echo "$TR_STEP" | jq -r '.child_jobs[0].id')
+acurl "$BASE_URL/api/jobs/$TR_FIRST/logs" | jq -r '.logs' | grep -q "FLAKY_FIRST_RUN" \
+    || fail "the first child did not run the failing branch"
+acurl "$BASE_URL/api/jobs/$TR_SECOND/logs" | jq -r '.logs' | grep -q "FLAKY_SECOND_RUN" \
+    || fail "the second child did not find the marker file"
+pass "task step retry: the first child failed, the retry child passed"
 
 # --- Summary ---
 echo ""
