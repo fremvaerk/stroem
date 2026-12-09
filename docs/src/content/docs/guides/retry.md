@@ -353,7 +353,7 @@ tasks:
           delay: "1m"
 ```
 
-**The server switch.** Retry on a `type: task` step works only when the server setting [`task_step_retry`](/reference/server-config/#task-step-retry) is `true` (it is `false` by default). Turn it on only after every server replica runs a release that has it. Only a step created while the switch is on can retry: a job that was created before, or while the switch was off, behaves as described in [When the switch is off](#when-the-switch-is-off). Turning the switch off stops only new steps; a job that was created while it was on keeps its retries.
+**The server switch.** Retry on a `type: task` step works only when the server setting [`task_step_retry`](/getting-started/configuration/#task_step_retry) is `true` (it is `false` by default). Turn it on only after every server replica runs a release that has it, and after the legacy-step check of the upgrade ([Upgrade and turn it on](/operations/recovery/#upgrade-and-turn-it-on)). Only a step created while the switch is on can retry: a job that was created before, or while the switch was off, behaves as described in [When the switch is off](#when-the-switch-is-off). Turning the switch off stops only new steps; a job that was created while it was on keeps its retries.
 
 **Which failures retry:**
 
@@ -361,7 +361,7 @@ tasks:
 |---|---|
 | The child job of the current attempt ends `failed` | The step retries, while it has attempts left |
 | The step `timeout` expires while the current child job still runs | The step retries, while it has attempts left. The server cancels the earlier child job |
-| The child job ends `cancelled` (a user cancel of the child, or the child's own job `timeout:`) | The step ends `cancelled`, no retry |
+| The child job ends `cancelled` (a user cancel of the child, or the child's own job `timeout:`) | The step ends `cancelled`, no retry. If the step `timeout` expires while the cancelled child job still stops (a worker step of it has not reported back yet), the step ends `failed` ("Step timed out") instead, also with no retry |
 | The server cannot start the child job (an input render error, the nesting depth limit, a `ref:` that cannot load) | The step fails, no retry |
 | The parent job is cancelled | No retry (see [Retry + cancellation](#retry--cancellation)) |
 
@@ -371,7 +371,7 @@ When the last attempt fails, `continue_on_failure` applies, as for any other ste
 
 **Input of each attempt.** The server renders the step's `input` again for each attempt, from the step's input at job creation (a workspace edit after the job was created does not change it). The outputs of upstream steps and the job input are the same at each attempt; a secret, a connection or global state can have a new value. A `type: file` input can use any file attached to the parent job, and a template that selects between attached files is rendered again at each attempt. A pinned step (`ref:`) runs the same commit at every attempt.
 
-**Timing.** The server starts the next attempt from a background loop that runs every [`recovery.sweep_interval_secs`](/reference/server-config/) (60 s by default), on the leader replica. A retry therefore starts up to one sweep interval later than its `delay` says, and later when many retries are due at the same time (the loop starts at most 50 jobs in one pass).
+**Timing.** The server starts the next attempt from a background loop that runs every [`recovery.sweep_interval_secs`](/operations/recovery/#configuration) (60 s by default), on the leader replica. A retry therefore starts up to one sweep interval later than its `delay` says, and later when the loop's pass before it takes long: the loop waits one full interval after each pass, and a pass can be long when many retries are due at the same time (it starts at most 50 jobs) or when an earlier job of the pass takes long to start its retry ([The retry loop](/operations/recovery/#the-retry-loop)).
 
 **Overlap after a timeout.** When the step timeout expires, the server cancels the earlier child job. Worker steps of that child stop at their worker's next cancellation check, so the next attempt can start before they have stopped. A longer `delay` makes this less likely. Make the work of the child task safe to run twice.
 

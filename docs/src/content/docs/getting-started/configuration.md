@@ -243,8 +243,8 @@ When `true`, `retry:` on a step whose action is `type: task` (on the step or on 
 
 - Only a step created while the setting is `true` can retry. Turning it off stops only new steps: a running job keeps the retries it was created with.
 - For a `type: task` step the retry budget is limited to the validated range: at most 10 executions, `delay` at most 1 hour.
-- The next attempt starts from the leader's task step retry loop, up to one `recovery.sweep_interval_secs` after the `delay`.
-- Turn it on only after every server replica runs a release that has it, and check the precondition first. To roll back, turn it off and wait for the jobs created while it was on before you downgrade. Both procedures are in [Recovery: Task step retry](/operations/recovery/#task-step-retry).
+- The next attempt starts from the leader's task step retry loop, up to one `recovery.sweep_interval_secs` after the `delay`, and later when the loop's pass before it takes long (see [The retry loop](/operations/recovery/#the-retry-loop)).
+- Check for legacy steps before the upgrade (after it only when you upgrade directly from a release that still retried a timed-out `type: task` step), and turn it on only after every server replica runs a release that has it. To roll back, turn it off and wait for the jobs created while it was on before you downgrade. Both procedures are in [Recovery: Upgrade and turn it on](/operations/recovery/#upgrade-and-turn-it-on) and [Roll back](/operations/recovery/#roll-back).
 
 Environment override: `STROEM__TASK_STEP_RETRY=true`.
 
