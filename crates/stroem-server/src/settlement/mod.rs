@@ -344,6 +344,9 @@ impl Settlement {
                     deferred::DispatchRounds::single()
                 });
             loop {
+                // One unit of progress of the retry loop per round (task step
+                // retry spec § 4.6).
+                crate::retry_wake::beat();
                 // Deferred steps: resolve every templated `ref:` the cascade
                 // promoted, before task / approval dispatch reads the real
                 // action types. An escaping error is a DB error: logged like

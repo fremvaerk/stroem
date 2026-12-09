@@ -8,6 +8,7 @@
 //! retry loop (`retry_wake`) creates a retry child; `wake_retries` runs one
 //! of its ticks.
 
+use crate::common::capture::capture;
 use crate::common::pinned::{
     api_req, claim_once, execute_task, job_log_text, pinned_workspace_fixture, register_worker,
     worker_req, PinnedFixture, PinnedFixtureOpts, ETL_MAIN, ETL_RELEASE, FIXTURE_WORKER_TOKEN,
@@ -76,6 +77,15 @@ actions:
   run-files-child:
     type: task
     task: files-child
+  run-files2-child:
+    type: task
+    task: files2-child
+  run-fan1000:
+    type: task
+    task: fan1000
+  run-fan1001:
+    type: task
+    task: fan1001
   # A cross-workspace task with a connection-typed input.
   call-deploy:
     type: task
@@ -381,6 +391,59 @@ tasks:
         action: run-files-child
         input:
           data_file: "{{ input.data_file }}"
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # T18b: the same with two file inputs.
+  files2-child:
+    input:
+      data_file:
+        type: file
+      extra_file:
+        type: file
+    flow:
+      work:
+        action: work
+  file2-retry:
+    input:
+      data_file:
+        type: file
+      extra_file:
+        type: file
+    flow:
+      run:
+        action: run-files2-child
+        input:
+          data_file: "{{ input.data_file }}"
+          extra_file: "{{ input.extra_file }}"
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # T18b: retry children whose loop expands into one insert statement
+  # (1 000 rows) or two (1 001 rows).
+  fan1000:
+    flow:
+      fan:
+        action: work
+        for_each: "{{ range(end=1000) | json_encode() }}"
+  fan1001:
+    flow:
+      fan:
+        action: work
+        for_each: "{{ range(end=1001) | json_encode() }}"
+  retry-fan1000:
+    flow:
+      run:
+        action: run-fan1000
+        retry:
+          max_attempts: 3
+          delay: 1s
+  retry-fan1001:
+    flow:
+      run:
+        action: run-fan1001
         retry:
           max_attempts: 3
           delay: 1s
@@ -3147,6 +3210,134 @@ async fn beats_per_flow_step_prepared_by_the_creator() -> Result<()> {
     Ok(())
 }
 
+/// Upload one file for `task` (the caller's own upload).
+async fn upload_for(app: &App, task: &str, name: &str) -> Result<String> {
+    let body: futures_core::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>> = Box::pin(
+        futures_util::stream::iter(vec![Ok(bytes::Bytes::from_static(b"a,b\n"))]),
+    );
+    Ok(stroem_server::input_files::upload::store_upload(
+        &app.state,
+        stroem_server::input_files::upload::UploadTarget {
+            workspace: "default",
+            task_name: task,
+            original_name: name,
+            content_type: "text/csv",
+            user_id: None,
+            origin: "api",
+        },
+        body,
+        None,
+    )
+    .await
+    .map_err(|e| anyhow::anyhow!("{e:?}"))?
+    .file_id)
+}
+
+/// The beats of the `advance` that creates the retry child of `task`'s
+/// `run` row; each of `fields` gets its own uploaded file, which the retry
+/// child must have attached.
+async fn file_retry_beats(app: &App, task: &str, fields: &[&str]) -> Result<u64> {
+    let mut input = serde_json::Map::new();
+    for f in fields {
+        input.insert(f.to_string(), json!(upload_for(app, task, f).await?));
+    }
+    let (st, resp) = execute_task(&app.router, "default", task, Value::Object(input), None).await;
+    assert_eq!(st, StatusCode::OK, "{resp}");
+    let parent: Uuid = resp["job_id"].as_str().expect("job_id").parse()?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    let beats = beats_of(app.state.settlement().advance(parent)).await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    for f in fields {
+        assert!(
+            stroem_db::JobInputFileRepo::get_for_field(&app.pool, kids[1].job_id, f)
+                .await?
+                .is_some(),
+            "{f} attached to the retry child"
+        );
+    }
+    Ok(beats)
+}
+
+/// T18b (spec § 4.6): attaching the files of a retry child beats once per
+/// file field (one lock, check and insert each, in the creation
+/// transaction).
+#[tokio::test]
+async fn beats_scale_with_the_file_fields_of_a_retry_child() -> Result<()> {
+    let app = app_with(true).await?;
+    let one = file_retry_beats(&app, "file-retry", &["data_file"]).await?;
+    let two = file_retry_beats(&app, "file2-retry", &["data_file", "extra_file"]).await?;
+    assert!(two > one, "one field: {one}, two fields: {two}");
+    Ok(())
+}
+
+/// The beats of the `advance` that creates the retry child of `task`'s
+/// `run` row, whose loop expands into `rows` instances.
+async fn fan_retry_beats(app: &App, task: &str, rows: i64) -> Result<u64> {
+    let parent = execute(app, task).await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    let beats = beats_of(app.state.settlement().advance(parent)).await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2);
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM job_step WHERE job_id = $1 AND loop_source IS NOT NULL",
+    )
+    .bind(kids[1].job_id)
+    .fetch_one(&app.pool)
+    .await?;
+    assert_eq!(n, rows);
+    Ok(beats)
+}
+
+/// T18b (spec § 4.6): a retry child's loop expansion beats once per insert
+/// statement: 1 001 rows take two statements, 1 000 rows one.
+#[tokio::test]
+async fn beats_per_insert_chunk_of_a_retry_childs_loop() -> Result<()> {
+    let app = app_with(true).await?;
+    let one_chunk = fan_retry_beats(&app, "retry-fan1000", 1000).await?;
+    let two_chunks = fan_retry_beats(&app, "retry-fan1001", 1001).await?;
+    assert!(
+        two_chunks > one_chunk,
+        "1 000 rows: {one_chunk}, 1 001 rows: {two_chunks}"
+    );
+    Ok(())
+}
+
+/// T18b (spec § 4.6): the task dispatch repeats its pass while a pass fails
+/// a row, and each pass beats: a due row that fails to render is one row
+/// (one beat) in the first pass, and a second pass finds nothing (one beat
+/// each).
+#[tokio::test]
+async fn beats_per_task_dispatch_pass() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    break_template(&app.pool, parent).await?;
+    let cfg = app
+        .state
+        .workspaces
+        .get_config("default")
+        .await
+        .expect("ws");
+    let task = cfg.tasks.get("retry-plain").expect("task").clone();
+    let beats = beats_of(stroem_server::settlement::dispatch::handle_task_steps(
+        &app.state.workspaces,
+        &app.pool,
+        &cfg,
+        "default",
+        parent,
+        &task,
+        app.state.job_defaults(),
+        &stroem_server::render_context::Snapshots::default(),
+    ))
+    .await?;
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "failed");
+    assert!(beats >= 3, "{beats}");
+    Ok(())
+}
+
 /// T18b: a retry child whose initialisation suspends approvals beats once
 /// per approval.
 #[tokio::test]
@@ -3287,17 +3478,24 @@ async fn the_retry_loop_dispatches_on_the_leader_and_beats_on_a_standby() -> Res
     Ok(())
 }
 
-/// T27 (leader warning): the retry loop warns about a legacy row (attempt
-/// > 0, no input template) but not about a row of this release in retry
-/// backoff.
+/// The `legacy task step row` warnings in `captured`, one line each.
+fn legacy_warnings(captured: &crate::common::capture::Captured) -> Vec<String> {
+    captured
+        .text()
+        .lines()
+        .filter(|l| l.contains("legacy task step row (retry_attempt > 0"))
+        .map(str::to_string)
+        .collect()
+}
+
+/// T27 (leader warning): the loop's leader tick warns about a legacy row
+/// (attempt > 0, no input template), with its job and step, but not about
+/// a row of this release in retry backoff.
 #[tokio::test]
 async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
     let app = app_with(true).await?;
     let ours = execute(&app, "retry-plain").await?;
-    let first = children(&app.pool, ours).await?[0].job_id;
-    fail_child(&app, first, "work").await?;
-    assert_eq!(step(&app.pool, ours, "run").await?.retry_attempt, 1);
-
+    schedule_retry(&app.pool, ours, "run", 1, 3600).await?;
     let legacy = execute(&app, "retry-plain").await?;
     schedule_retry(&app.pool, legacy, "run", 1, 3600).await?;
     sqlx::query("UPDATE job_step SET input_template = NULL WHERE job_id = $1")
@@ -3305,22 +3503,32 @@ async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
         .execute(&app.pool)
         .await?;
 
-    // The loop's own step (`run_loop` calls it at each leader tick).
-    let mut checked = false;
-    let warned = stroem_server::retry_wake::check_legacy_rows_once(&app.state, &mut checked).await;
-    assert_eq!(warned, Some(vec![(legacy, "run".to_string())]));
-    assert!(checked);
+    let (captured, _guard) = capture();
+    let mut ls = stroem_server::retry_wake::LoopState::default();
+    let ran = stroem_server::retry_wake::leader_tick(&app.state, &mut ls).await?;
+    assert_eq!(ran, Some(0), "nothing is due");
+    assert!(ls.legacy_checked);
+    let warnings = legacy_warnings(&captured);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&format!("job_id={legacy}")),
+        "{warnings:?}"
+    );
+    assert!(warnings[0].contains("step=run"), "{warnings:?}");
+    assert!(!warnings[0].contains(&ours.to_string()), "{warnings:?}");
     Ok(())
 }
 
-/// T27 (leader warning): a scan that fails (the database is unreachable at
-/// the first leader tick) is tried again at the next one; a scan that
-/// succeeds warns once per process.
+/// T27 (leader warning): a leader tick whose legacy scan fails (the
+/// database unreachable) runs no tick, so a due legacy row is not
+/// dispatched before a scan has named it; the next leader tick scans, warns
+/// about the row, and only then dispatches it. A scan that succeeded is not
+/// repeated in the process.
 #[tokio::test]
-async fn a_failed_legacy_scan_is_tried_again_at_the_next_tick() -> Result<()> {
+async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
     let app = app_with(true).await?;
     let legacy = execute(&app, "retry-plain").await?;
-    schedule_retry(&app.pool, legacy, "run", 1, 3600).await?;
+    schedule_retry(&app.pool, legacy, "run", 1, -1).await?;
     sqlx::query("UPDATE job_step SET input_template = NULL WHERE job_id = $1")
         .bind(legacy)
         .execute(&app.pool)
@@ -3331,17 +3539,29 @@ async fn a_failed_legacy_scan_is_tried_again_at_the_next_tick() -> Result<()> {
         .connect_lazy_with((*app.pool.connect_options()).clone());
     unreachable.pool.close().await;
 
-    let mut checked = false;
-    let warned =
-        stroem_server::retry_wake::check_legacy_rows_once(&unreachable, &mut checked).await;
-    assert_eq!(warned, None);
-    assert!(!checked, "a failed scan is not a check");
+    let (captured, _guard) = capture();
+    let mut ls = stroem_server::retry_wake::LoopState::default();
+    let ran = stroem_server::retry_wake::leader_tick(&unreachable, &mut ls).await;
+    assert!(
+        matches!(ran, Ok(None)),
+        "no tick after a failed scan: {ran:?}"
+    );
+    assert!(!ls.legacy_checked, "a failed scan is not a check");
+    assert!(legacy_warnings(&captured).is_empty());
 
-    let warned = stroem_server::retry_wake::check_legacy_rows_once(&app.state, &mut checked).await;
-    assert_eq!(warned, Some(vec![(legacy, "run".to_string())]));
-    assert!(checked);
-    let warned = stroem_server::retry_wake::check_legacy_rows_once(&app.state, &mut checked).await;
-    assert_eq!(warned, None, "once per process");
+    let ran = stroem_server::retry_wake::leader_tick(&app.state, &mut ls).await?;
+    assert_eq!(ran, Some(1), "the scan, then the tick");
+    assert!(ls.legacy_checked);
+    let warnings = legacy_warnings(&captured);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains(&format!("job_id={legacy}")),
+        "{warnings:?}"
+    );
+    assert_eq!(children(&app.pool, legacy).await?.len(), 2, "dispatched");
+
+    stroem_server::retry_wake::leader_tick(&app.state, &mut ls).await?;
+    assert_eq!(legacy_warnings(&captured).len(), 1, "once per process");
     Ok(())
 }
 
@@ -3557,8 +3777,9 @@ async fn beats_per_deferred_row_resolved() -> Result<()> {
 
 /// The beats of one deferred-resolution pass over `task`'s deferred rows
 /// (promoted by a cascade after `first` completed), with the job's pin memo
-/// seeded with `pins` (workspace, ref, commit) first. Every deferred row
-/// resolves.
+/// seeded with `pins` (workspace, ref, commit) first, minus the beats of a
+/// resolution that finds no deferred row (its per-pass beat). Every
+/// deferred row resolves.
 async fn deferred_pass_beats(
     fx: &PinnedFixture,
     task_name: &str,
@@ -3581,17 +3802,19 @@ async fn deferred_pass_beats(
         .map(|s| s.step_name)
         .collect();
     assert!(!deferred.is_empty());
-    let beats = beats_of(stroem_server::settlement::deferred::resolve_deferred_steps(
-        &fx.state.workspaces,
-        &fx.pool,
-        &cfg,
-        "etl",
-        job_id,
-        &task,
-        fx.state.job_defaults(),
-        &snapshots,
-    ))
-    .await?;
+    let resolve = || {
+        stroem_server::settlement::deferred::resolve_deferred_steps(
+            &fx.state.workspaces,
+            &fx.pool,
+            &cfg,
+            "etl",
+            job_id,
+            &task,
+            fx.state.job_defaults(),
+            &snapshots,
+        )
+    };
+    let beats = beats_of(resolve()).await?;
     for name in &deferred {
         let row = step(&fx.pool, job_id, name).await?;
         assert_eq!(
@@ -3601,7 +3824,9 @@ async fn deferred_pass_beats(
             row.error_message
         );
     }
-    Ok(beats)
+    // Nothing is deferred any more: the per-pass beats only.
+    let idle = beats_of(resolve()).await?;
+    Ok(beats - idle)
 }
 
 /// T18b: deferred resolution beats once per row: three rows with the same
@@ -3616,6 +3841,58 @@ async fn deferred_resolution_beats_scale_with_the_rows() -> Result<()> {
     let three = deferred_pass_beats(&fx, "three-deferred", &memo).await?;
     assert!(one >= 1, "{one}");
     assert!(three >= 3 * one, "one row: {one}, three rows: {three}");
+    Ok(())
+}
+
+/// T18b (spec § 4.6): deferred resolution beats once per row even when a
+/// row does no work of its own: another resolver holds every row's lease,
+/// so each row is skipped before any pin load or memo write.
+#[tokio::test]
+async fn deferred_resolution_beats_per_row_whose_lease_is_held() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let job_id = execute_etl(&fx.router, "three-deferred").await?;
+    JobRepo::mark_running_if_pending_server(&fx.pool, job_id).await?;
+    JobStepRepo::mark_completed(&fx.pool, job_id, "first", Some(json!({}))).await?;
+    let cfg = fx.state.workspaces.get_config("etl").await.expect("etl");
+    let task = cfg.tasks.get("three-deferred").expect("task").clone();
+    let snapshots = stroem_server::render_context::Snapshots::default();
+    stroem_server::cascade::execute(&fx.pool, job_id, &task, Some(&cfg), &snapshots).await?;
+    let deferred: Vec<String> = JobStepRepo::get_steps_for_job(&fx.pool, job_id)
+        .await?
+        .into_iter()
+        .filter(|s| s.action_type == "deferred" && s.status == "ready")
+        .map(|s| s.step_name)
+        .collect();
+    assert_eq!(deferred.len(), 3);
+    // Another resolver's leases, for an hour.
+    let other = Uuid::new_v4();
+    for name in &deferred {
+        assert!(JobStepRepo::take_resolve_lease(&fx.pool, job_id, name, other, 3600.0).await?);
+    }
+    let resolve = || {
+        stroem_server::settlement::deferred::resolve_deferred_steps(
+            &fx.state.workspaces,
+            &fx.pool,
+            &cfg,
+            "etl",
+            job_id,
+            &task,
+            fx.state.job_defaults(),
+            &snapshots,
+        )
+    };
+    let beats = beats_of(resolve()).await?;
+    for name in &deferred {
+        let row = step(&fx.pool, job_id, name).await?;
+        assert_eq!(
+            (row.status.as_str(), row.action_type.as_str()),
+            ("ready", "deferred"),
+            "{name}: left to the lease holder"
+        );
+    }
+    // The pass's own beat plus one per row (3).
+    let (pass, rows) = (1, 3);
+    assert!(beats >= pass + rows, "{beats}");
     Ok(())
 }
 

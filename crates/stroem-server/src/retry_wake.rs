@@ -52,8 +52,7 @@ pub fn start(state: AppState, cancel: CancellationToken) -> JoinHandle<()> {
 async fn run_loop(state: AppState, cancel: CancellationToken) {
     let interval = Duration::from_secs(state.config.recovery.sweep_interval_secs);
     tracing::info!("Task step retry loop started (interval={:?})", interval);
-    let mut cursor = None;
-    let mut legacy_checked = false;
+    let mut ls = LoopState::default();
     loop {
         state.background_tasks.retry_wake_beat.beat();
         tokio::select! {
@@ -68,24 +67,48 @@ async fn run_loop(state: AppState, cancel: CancellationToken) {
         if !state.leader.is_leader() {
             continue;
         }
-        check_legacy_rows_once(&state, &mut legacy_checked).await;
-        if let Err(e) = tick(&state, &mut cursor).await {
+        if let Err(e) = leader_tick(&state, &mut ls).await {
             tracing::error!("Task step retry tick failed: {:#}", e);
         }
     }
 }
 
+/// What the loop keeps between its leader ticks.
+#[derive(Debug, Default)]
+pub struct LoopState {
+    /// Where the next tick's listing starts ([`tick`]).
+    pub cursor: Option<Uuid>,
+    /// A legacy-row scan succeeded in this process.
+    pub legacy_checked: bool,
+}
+
+/// One pass of the loop on the leader: the legacy-row scan until one has
+/// succeeded in this process, then one [`tick`]. `Ok(None)`: no tick ran
+/// (the scan failed); `Ok(Some(n))`: the tick advanced `n` jobs.
+pub async fn leader_tick(state: &AppState, ls: &mut LoopState) -> Result<Option<usize>> {
+    check_legacy_rows_once(state, &mut ls.legacy_checked).await;
+    // No tick before a scan has succeeded: a tick could dispatch a due
+    // legacy row that then ends before a later scan names it (and with the
+    // database unreachable the tick would fail anyway).
+    if !ls.legacy_checked {
+        return Ok(None);
+    }
+    tick(state, &mut ls.cursor).await.map(Some)
+}
+
 /// The warning for a legacy row (spec § 5).
 const LEGACY_ROW_WARNING: &str = "legacy task step row (retry_attempt > 0, no input template): \
      the rollout precondition of task step retry is not met; let the job finish or cancel it. \
-     A type: task row: its unstamped children are stale, and the step fails at its own \
-     step timeout. A for_each placeholder has no such fallback (it is never dispatched or \
-     timed out): it waits until the job is cancelled";
+     A type: task row: its unstamped children are stale (their results change nothing); \
+     if this release dispatches the step (a ready row), its new child job settles it, \
+     completed or failed; otherwise it fails at its own step timeout, without retry. \
+     A for_each placeholder has no such fallback (it is never dispatched or timed out): \
+     it waits until the job is cancelled";
 
 /// The loop's legacy-row check at a leader tick: [`warn_legacy_rows`]
 /// until one scan succeeds (`checked`), so once per process. Returns the
 /// rows it warned about, `None` when it did not scan or the scan failed.
-pub async fn check_legacy_rows_once(
+async fn check_legacy_rows_once(
     state: &AppState,
     checked: &mut bool,
 ) -> Option<Vec<(Uuid, String)>> {
@@ -182,7 +205,10 @@ mod tests {
     #[test]
     fn the_legacy_warning_covers_task_rows_and_placeholders() {
         assert!(LEGACY_ROW_WARNING.contains("let the job finish or cancel it"));
-        assert!(LEGACY_ROW_WARNING.contains("step timeout"));
+        // A task row: both outcomes of spec § 4.1.
+        assert!(LEGACY_ROW_WARNING.contains("if this release dispatches the step"));
+        assert!(LEGACY_ROW_WARNING.contains("its new child job settles it"));
+        assert!(LEGACY_ROW_WARNING.contains("otherwise it fails at its own step timeout"));
         assert!(LEGACY_ROW_WARNING.contains("for_each placeholder"));
         assert!(LEGACY_ROW_WARNING.contains("until the job is cancelled"));
     }

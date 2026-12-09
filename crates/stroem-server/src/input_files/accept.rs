@@ -137,6 +137,9 @@ pub async fn attach_all_tx(
         });
     }
     for (field, file_id) in values {
+        // One unit of progress of the retry loop (task step retry spec
+        // § 4.6): a lock, a check and an insert per field.
+        crate::retry_wake::beat();
         if !JobInputFileRepo::attach_tx(&mut *tx, job_id, field, file_id, &rules).await? {
             return Err(anyhow::Error::new(FileInputError {
                 field: field.clone(),

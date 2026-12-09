@@ -245,6 +245,9 @@ pub async fn resolve_deferred_steps_with(
     // all fail resolution needs one pass per instance.
     let mut passes = 0usize;
     loop {
+        // One unit of progress of the retry loop per pass (task step retry
+        // spec § 4.6).
+        crate::retry_wake::beat();
         let (failed_any, step_count) = resolve_pass(
             workspaces,
             pool,

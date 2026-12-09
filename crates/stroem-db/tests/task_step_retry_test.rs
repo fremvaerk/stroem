@@ -128,6 +128,29 @@ async fn t18d_pool_insert_failure_in_a_later_chunk_writes_nothing() -> Result<()
     Ok(())
 }
 
+/// `create_steps_tx_with` calls its progress callback once per insert
+/// statement (the server's retry loop beats there, spec § 4.6): 2 150 rows
+/// are three statements; no rows are none.
+#[tokio::test]
+async fn t18d_insert_progress_is_reported_per_statement() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job_id = make_job(&pool).await?;
+    let steps: Vec<NewJobStep> = (0..2150)
+        .map(|i| script_step(job_id, &format!("s{i}"), "pending"))
+        .collect();
+    let mut tx = pool.begin().await?;
+    let mut calls = 0;
+    JobStepRepo::create_steps_tx_with(&mut tx, &steps, &mut || calls += 1).await?;
+    tx.commit().await?;
+    assert_eq!(calls, 3);
+    assert_eq!(count_steps(&pool, job_id).await?, 2150);
+    let mut tx = pool.begin().await?;
+    let mut calls = 0;
+    JobStepRepo::create_steps_tx_with(&mut tx, &[], &mut || calls += 1).await?;
+    assert_eq!(calls, 0);
+    Ok(())
+}
+
 // ─── helpers for `type: task` rows and their children ─────────────────
 
 /// A `type: task` row. `eligible` writes an `input_template` (the switch

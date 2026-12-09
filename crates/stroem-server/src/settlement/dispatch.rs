@@ -52,6 +52,9 @@ pub async fn handle_task_steps(
     // until a pass fails nothing. Bounded by the flow size: every failing
     // pass retires at least one step.
     for _ in 0..(task.flow.len() + 1) {
+        // One unit of progress of the retry loop per pass (task step retry
+        // spec § 4.6): a pass reads the job's rows even when it finds none.
+        crate::retry_wake::beat();
         let failed_any = handle_task_steps_pass(
             workspaces,
             pool,
@@ -1467,6 +1470,9 @@ pub async fn init(
         .await
         .context("read deferred steps")?;
     loop {
+        // One unit of progress of the retry loop per round (task step retry
+        // spec § 4.6).
+        crate::retry_wake::beat();
         // Deferred steps: a root step with a templated `ref:` is inserted
         // `ready`, so without this call it would wait for recovery. A
         // resolution failure fails only its step; an escaping (DB) error

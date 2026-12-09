@@ -413,7 +413,19 @@ impl JobStepRepo {
         conn: &mut sqlx::PgConnection,
         steps: &[NewJobStep],
     ) -> Result<()> {
+        Self::create_steps_tx_with(conn, steps, &mut || {}).await
+    }
+
+    /// [`Self::create_steps_tx`] that calls `on_chunk` before each statement,
+    /// so a caller can record progress per statement (the server's retry
+    /// loop heartbeat).
+    pub async fn create_steps_tx_with(
+        conn: &mut sqlx::PgConnection,
+        steps: &[NewJobStep],
+        on_chunk: &mut (dyn FnMut() + Send),
+    ) -> Result<()> {
         for chunk in steps.chunks(STEP_INSERT_CHUNK) {
+            on_chunk();
             Self::insert_steps_chunk(&mut *conn, chunk).await?;
         }
         Ok(())

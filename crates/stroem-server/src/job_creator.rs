@@ -831,7 +831,8 @@ pub(crate) fn create_job_for_task_inner<'a>(
             .await?;
         }
 
-        JobStepRepo::create_steps_tx(&mut tx, &new_steps)
+        // A beat per insert statement (task step retry spec § 4.6).
+        JobStepRepo::create_steps_tx_with(&mut tx, &new_steps, &mut crate::retry_wake::beat)
             .await
             .context("Failed to create job steps")?;
 
