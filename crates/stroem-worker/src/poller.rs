@@ -733,8 +733,9 @@ pub(crate) async fn execute_claimed_step(
 
     // ── Upload new state if /state-out has content ───────────────────────────
     if result.is_ok() {
-        // Every runner joins its log readers before it returns (kube: a 10 s
-        // drain), so the collector holds every state line the step printed.
+        // The runners join their log readers before they return, with two
+        // bounded waits (kube: a 10 s log drain; shell: 500 ms after a cancel).
+        // A line delivered later is lost from the job log and from state alike.
         let collected: StateLines =
             std::mem::take(&mut *state_lines.lock().unwrap_or_else(PoisonError::into_inner));
         if let Some(ref sod) = state_out_dir_path {
@@ -2838,10 +2839,53 @@ mod tests {
                 .unwrap_or_else(|| panic!("no log push carried {line:?}"))
         }
 
-        async fn run_state_step(mock_server: &MockServer, script: &str) {
+        /// Printed after the early lines; the late lines wait until a log
+        /// push has carried it.
+        const EARLY_LINES_SENT: &str = "early-lines-sent";
+
+        /// Answers a log push with 200, and creates `gate` once a push
+        /// carries [`EARLY_LINES_SENT`].
+        struct OpenGateOnPush {
+            gate: std::path::PathBuf,
+        }
+
+        impl wiremock::Respond for OpenGateOnPush {
+            fn respond(&self, request: &wiremock::Request) -> ResponseTemplate {
+                let body: serde_json::Value =
+                    serde_json::from_slice(&request.body).unwrap_or_default();
+                let carries_marker = body["lines"]
+                    .as_array()
+                    .is_some_and(|lines| lines.iter().any(|l| l["line"] == EARLY_LINES_SENT));
+                if carries_marker {
+                    std::fs::write(&self.gate, b"").unwrap();
+                }
+                ResponseTemplate::new(200)
+            }
+        }
+
+        /// Run a step that prints `early`, waits until the worker has pushed
+        /// those lines to the server (a log flush in between, no sleep), then
+        /// prints `late` and exits 0.
+        async fn run_state_step(mock_server: &MockServer, early: &str, late: &str) {
+            let gate_dir = tempfile::tempdir().unwrap();
+            let gate = gate_dir.path().join("flushed");
+            // Higher priority than the catch-all log mock of `mount_common_mocks`.
+            Mock::given(method("POST"))
+                .and(path_regex(r"/worker/jobs/.+/logs"))
+                .respond_with(OpenGateOnPush { gate: gate.clone() })
+                .with_priority(1)
+                .mount(mock_server)
+                .await;
             mount_workspace(mock_server).await;
             mount_common_mocks(mock_server).await;
             mount_state_uploads(mock_server).await;
+            // At most 10 s; without a flush the precondition asserts fail.
+            let script = format!(
+                "{early}echo '{EARLY_LINES_SENT}'\n\
+                 i=0; while [ ! -e '{gate}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 {late}",
+                gate = gate.display()
+            );
             let client = Arc::new(ServerClient::new(
                 &mock_server.uri(),
                 "test-token",
@@ -2854,7 +2898,7 @@ mod tests {
                 client,
                 Arc::new(StepExecutor::new()),
                 ws_cache,
-                make_step(Uuid::new_v4(), script),
+                make_step(Uuid::new_v4(), &script),
                 Uuid::new_v4(),
                 #[cfg(feature = "agent")]
                 None,
@@ -2874,9 +2918,8 @@ mod tests {
             run_state_step(
                 &mock_server,
                 "echo 'STATE: {\"early\": 1}'\n\
-                 echo 'GLOBAL_STATE: {\"g_early\": 1}'\n\
-                 sleep 2\n\
-                 echo 'state-step-done'\n",
+                 echo 'GLOBAL_STATE: {\"g_early\": 1}'\n",
+                "echo 'state-step-done'\n",
             )
             .await;
 
@@ -2909,9 +2952,8 @@ mod tests {
                 "echo 'STATE: {\"shared\": \"early\", \"a\": 1}'\n\
                  echo 'GLOBAL_STATE: {\"g_shared\": \"early\", \"ga\": 1}'\n\
                  echo 'STATE: {\"from_stderr\": 1}' >&2\n\
-                 echo 'GLOBAL_STATE: {\"g_from_stderr\": 1}' >&2\n\
-                 sleep 2\n\
-                 echo 'STATE: {\"shared\": \"late\", \"b\": 2}'\n\
+                 echo 'GLOBAL_STATE: {\"g_from_stderr\": 1}' >&2\n",
+                "echo 'STATE: {\"shared\": \"late\", \"b\": 2}'\n\
                  echo 'GLOBAL_STATE: {\"g_shared\": \"late\", \"gb\": 2}'\n",
             )
             .await;
