@@ -1,6 +1,6 @@
 # Retry on `type: task` steps — Design
 
-Revision 6 (2026-12-09). Builds on Phase A (PR #26, branch
+Revision 7 (2026-12-09). Builds on Phase A (PR #26, branch
 `fix/task-step-retry-timeout`), which makes `retry:` have no effect on a
 `type: task` step on every path. This spec makes it work. Branch
 `feat/task-step-retry`, stacked on Phase A while #26 is open.
@@ -28,10 +28,14 @@ the redaction bound limits large retried trees (§ 4.9).
 Revision 6 answers the fifth: the `on_suspended` claim of revision 5 is
 dropped (it reached into approval hook delivery: three emitters, partial
 hook creation, the message write); the duplicate-hook race of concurrent
-`advance` calls is decision D11, and the timers are deduplicated per job
-(§ 4.6); reconcile leaves cancelled children to the cancellation path
-(§ 4.7); the legacy precondition names its order, its step states and
-`for_each` placeholders (§ 4.1, § 5).
+`advance` calls is decision D11 (§ 4.6); reconcile leaves cancelled children
+to the cancellation path (§ 4.7); the legacy precondition names its order,
+its step states and `for_each` placeholders (§ 4.1, § 5).
+Revision 7 answers the sixth: the per-job timer deduplication of revision 6
+is dropped (it was a mitigation for D11, not a guarantee, and its rearm rules
+added cases): one timer per `RetryScheduled`, no rearm (§ 4.6); reconcile
+lists a stale child only through the stamped branch, never a cancelled one
+(§ 4.7); the precondition also lists deferred placeholders (§ 5).
 
 ## 1. Problem
 
@@ -131,7 +135,7 @@ Proposed; none is decided yet. Each has a recommendation.
 | D7 | UI | Show "attempt N" on each child job link when a step has more than one child. The attempt counter and the Retry History panel already work for rows with a budget. | No UI change. |
 | D8 | Release | Release Phase A first (it fixes a bug and is MERGE-READY), and this feature in a later release. | Release both together. |
 | D9 | An out-of-range `retry:` on a `type: task` action (action-level `retry:` is never range-checked, TODO.md) | `build_step` clamps a task row's budget to the validated range: at most 10 executions, `delay` at most 1 h. Worker rows are unchanged. | Reject it in validation (an error): a workspace that loads today may then fail to load. |
-| D11 | Duplicate `on_suspended` hooks. Two concurrent `advance` calls of one job can both see an approval (or an agent `ask_user`) step become `suspended` and both fire its hooks; this exists today for any two concurrent events of a job (two worker completions, two child results). The retry wake-up adds `advance` calls (§ 4.6). | Leave it out of this feature: a TODO.md entry for a separate fix of hook delivery (one claim on the shared emission path, the message persisted with the suspension, a contract for partial hook creation). This feature only keeps its own timers from adding concurrency on one replica (§ 4.6). | Fix hook delivery in this feature. |
+| D11 | Duplicate `on_suspended` hooks. Two concurrent `advance` calls of one job can both see an approval (or an agent `ask_user`) step become `suspended` and both fire its hooks; this exists today for any two concurrent events of a job (two worker completions, two child results). The retry wake-up adds `advance` calls: a timer and Phase 4.7, or two timers of one job that are due together, can run at the same time (§ 4.6), so the race becomes more frequent in jobs that have both retried task steps and approvals. | Leave it out of this feature: a TODO.md entry for a separate fix of hook delivery (one claim on the shared emission path, the message persisted with the suspension, a contract for partial hook creation). | Fix hook delivery in this feature. |
 | D10 | A file-input template that selects between two attached files with global state | Document it: every attempt may use any file attached to the parent job (stable authorization), and the selection is rendered again at each attempt, like every other input field. | Freeze the selection of attempt 1 for later attempts (store the rendered file IDs). |
 
 ## 4. Design
@@ -325,9 +329,10 @@ failure is only in `error_message`.
   creation, and a permanent pin error settles the job `failed` and continues
   to its terminal handling. A transient pin error leaves the row due.
 - **Fast path.** On `RetryScheduled` for a `type: task` row, the replica
-  spawns a task that sleeps the delay plus 1 s and then calls `advance`; when
-  that `advance` leaves a task row of the job waiting, it arms a timer for
-  the next deadline. A stopped replica loses its timers.
+  spawns a task that sleeps the delay plus 1 s and then calls `advance`, once.
+  There is no rearm: a wake that could not dispatch (a transient pin error)
+  leaves the row due for Phase 4.7, which is bounded; a sibling row has its
+  own timer. A stopped replica loses its timers.
 - **Durable path.** New recovery Phase 4.7 (leader): `advance` every
   `pending`/`running` job that has a `ready`, non-deferred `type: task` row
   due for at least 10 s (`retry_at <= NOW() - 10 s`, so it rarely runs at the
@@ -336,14 +341,11 @@ failure is only in `error_message`.
   logged and the sweep goes on).
 - Both are safe to repeat: `advance` is idempotent, and the claim lets one
   dispatcher win. A timer that fires on a terminal job does nothing.
-- **One timer per job and replica.** A replica keeps at most one pending
-  wake per job: a new `RetryScheduled` for a job that already has a pending
-  timer keeps the earlier deadline (the later row is still due then or is
-  woken by its own timer after the first fires, or by Phase 4.7). Two
-  instances that fail together on one replica therefore cause one wake, not
-  two concurrent `advance` calls. Failures handled on different replicas can
-  still wake one job twice, as the failures themselves did; the duplicate
-  `on_suspended` race that this allows is D11.
+- **Concurrent wakes.** A timer and Phase 4.7, or the timers of two rows of
+  one job that are due together, can call `advance` for the same job at the
+  same time. That is safe for the task rows (the claim), but two concurrent
+  `advance` calls can both fire an approval sibling's `on_suspended`; that
+  race is D11.
 - The listing reads `ready` rows, which are few. The implementation checks its
   plan; a new index, if one is needed, goes in its own migration (AGENTS.md,
   Database tripwire).
@@ -356,9 +358,13 @@ failure is only in `error_message`.
 - The stale child's `propagate` is a no-op (§ 4.5); the parent is advanced.
 - **Reconcile** (`get_settled_descendants_with_running_parent_step`, renamed)
   lists a `type: task` descendant that is terminal, drained (no `running` /
-  `claimed` step) and not yet handled (`metrics_recorded_at IS NULL`), when
-  its parent step is `running` (as today) OR it is stamped and ended
-  `completed`, `failed` or `skipped`.
+  `claimed` step) and not yet handled (`metrics_recorded_at IS NULL`), in two
+  branches:
+  - it is the current child (§ 4.1) of a `running` step (today's branch,
+    narrowed to the current child);
+  - it is stamped and ended `completed`, `failed` or `skipped`, whatever its
+    parent step's status or attempt.
+  A stale `cancelled` child matches neither branch.
   - Not yet handled: a handled predecessor is no longer advanced again on
     every sibling event (with many retried instances that was quadratic).
   - Stamped, whatever the parent step's status: a child that settled at
@@ -370,10 +376,12 @@ failure is only in `error_message`.
     are created by this release, so their `metrics_recorded_at` is reliable
     (a child from before migration 037 can have it unset although its hooks
     fired).
-  - A stamped `cancelled` child under a step that is not `running` is left to
-    the cancellation path (`Settlement::cancel` ends with the child's own
-    `advance`): reconcile could otherwise run its terminal handling (hooks,
-    log archive) before the cancel has written its steps and its log line.
+  - A stale `cancelled` child (Phase 2.1 cancelled it, or the step is no
+    longer `running`) is left to the cancellation path (`Settlement::cancel`
+    ends with the child's own `advance`): reconcile could otherwise run its
+    terminal handling (hooks, log archive) before the cancel has written its
+    steps and its log line. (A cancelled current child under a `running`
+    step is listed as today.)
   - The terminal-handling claim still decides between concurrent callers.
 - **Bounds:** Phase 2.1 and Phase 4.7 do at most 50 jobs per sweep and start
   no new work after 60 s. Under a backlog, a cancel or a wake-up waits for a
@@ -449,8 +457,9 @@ failure is only in `error_message`.
 - **Precondition: no live legacy row.** This query (in the operations docs)
   must return no row; if it does, let those jobs finish or cancel them:
   `SELECT s.job_id, s.step_name FROM job_step s JOIN job j USING (job_id)
-  WHERE s.action_type = 'task' AND s.retry_attempt > 0 AND s.status IN
-  ('ready', 'running') AND j.status IN ('pending', 'running')`.
+  WHERE s.retry_attempt > 0 AND (s.action_type IN ('task', 'deferred') OR
+  s.for_each_expr IS NOT NULL) AND s.status IN ('ready', 'running') AND
+  j.status IN ('pending', 'running')`.
   - Run it when no replica older than Phase A runs any more: such a replica
     can still create a legacy row. With D8 (Phase A released first), run it
     before this upgrade; when this upgrade replaces a release older than
@@ -458,8 +467,10 @@ failure is only in `error_message`.
     § 4.1 bounds the outcome for a row created during the rolling update.
   - Only `ready` and `running` rows: a terminal legacy row can no longer
     dispatch or take a child's result.
-  - It lists legacy `for_each` placeholders too; for them the precondition is
-    required (§ 4.1).
+  - It lists legacy `for_each` placeholders too (of any action type, and
+    still deferred ones: a resolve keeps `ready` and `for_each_expr`); for
+    them the precondition is required (§ 4.1). A deferred row can resolve to
+    a task action, so it is listed too.
   - Phase A creates no new such row. The leader logs
   a warning for each such row at its first sweep after the upgrade. If the
   precondition is not met, § 4.1 bounds the outcome, except while an older
@@ -532,9 +543,11 @@ stroem-db:
    under a `running` step, and an unstamped child under a row at attempt 1;
    not the current child, not an unstamped child under a row at attempt 0.
 7. The reconcile listing: lists a terminal, drained, unhandled stamped child
-   that ended `completed`/`failed`/`skipped` under a `ready` or `failed` step;
-   not a handled child; not a stamped `cancelled` child under a step that is
-   not `running`; not an unstamped child under a step that is not `running`.
+   that ended `completed`/`failed`/`skipped` under a `ready`, `failed` or
+   `running` (later attempt) step, and the current child of a `running` step;
+   not a handled child; not a stale `cancelled` child, under a step that is
+   not `running` or under a `running` replacement; not an unstamped child
+   under a step that is not `running`.
 8. The Phase 4.7 listing: a due row is listed; a row not yet due, a deferred
    row, a row of a terminal job are not; the cursor reaches a second page.
 9. `fail_or_retry` writes `retry_at` from `clock_timestamp()` after a held
@@ -571,9 +584,9 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
     step skipped) settles the step; a render failure during the wake promotes
     an approval successor and suspends it, and, as the last step of a nested
     job, settles that job and propagates to its parent; a permanent pin error
-    during the backoff settles the job and propagates. Two instances of one
-    job that fail together on one replica arm one timer, and the second
-    row is dispatched when it is due (recovery off).
+    during the backoff settles the job and propagates. A timer whose
+    `advance` hits a transient pin error does not rearm; Phase 4.7 dispatches
+    the row later.
 19. The user cancels the current child and its worker holds the
     acknowledgement past the step timeout: the timeout fails the step
     ("Step timed out", no retry), no second child is created, and the child's
@@ -602,7 +615,8 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
     nothing, the stamped attempt-1 child settles the step; the same row with
     an unstamped attempt-1 child from an older release: both are cancelled,
     and the step fails at its step timeout; the leader logs the legacy row;
-    a `ready` legacy `for_each` placeholder gets no child from dispatch.
+    a `ready` legacy `for_each` placeholder gets no child from dispatch; the
+    precondition query lists a spent placeholder that is still deferred.
 28. Switch off: no budget and no template on new task rows; behaviour as
     Phase A.
 29. Each failed child fires its own task-level `on_error` (D3 as
