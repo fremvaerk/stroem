@@ -464,3 +464,62 @@ async fn t9_retry_at_counts_from_after_a_held_lock() -> Result<()> {
     );
     Ok(())
 }
+
+// ─── T5: child results check the attempt ──────────────────────────────
+
+#[tokio::test]
+async fn t5_completed_child_of_an_earlier_attempt_writes_nothing() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 1).await?;
+
+    let written =
+        JobStepRepo::mark_completed_if_running(&pool, job, "run", Some(json!({"a": 1})), 0).await?;
+    assert!(!written);
+    assert_eq!(step_row(&pool, job, "run").await?.status, "running");
+
+    let written =
+        JobStepRepo::mark_completed_if_running(&pool, job, "run", Some(json!({"a": 2})), 1).await?;
+    assert!(written);
+    let row = step_row(&pool, job, "run").await?;
+    assert_eq!(row.status, "completed");
+    assert_eq!(row.output, Some(json!({"a": 2})));
+    Ok(())
+}
+
+#[tokio::test]
+async fn t5_cancelled_child_of_an_earlier_attempt_writes_nothing() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 1).await?;
+
+    assert!(!JobStepRepo::mark_cancelled_for_child(&pool, job, "run", 0).await?);
+    assert_eq!(step_row(&pool, job, "run").await?.status, "running");
+
+    assert!(JobStepRepo::mark_cancelled_for_child(&pool, job, "run", 1).await?);
+    assert_eq!(step_row(&pool, job, "run").await?.status, "cancelled");
+    Ok(())
+}
+
+/// An unstamped child is attempt 0: its result settles only a row at 0.
+#[tokio::test]
+async fn t5_unstamped_child_settles_only_a_row_at_attempt_0() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "zero", false, None),
+            task_step(job, "one", false, None),
+        ],
+    )
+    .await?;
+    set_running(&pool, job, "zero", 0).await?;
+    set_running(&pool, job, "one", 1).await?;
+
+    assert!(JobStepRepo::mark_completed_if_running(&pool, job, "zero", None, 0).await?);
+    assert!(!JobStepRepo::mark_completed_if_running(&pool, job, "one", None, 0).await?);
+    Ok(())
+}

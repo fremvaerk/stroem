@@ -904,23 +904,28 @@ impl JobStepRepo {
         Ok(())
     }
 
-    /// [`Self::mark_completed`], only while the step is `running`. Returns
-    /// whether it wrote. A child job's result settles its `type: task` step
-    /// through this: a step that already left `running` (a timeout failed
-    /// it, a cancellation cancelled it) is not overwritten by a stale child.
+    /// [`Self::mark_completed`], only while the step is `running` at
+    /// `child_attempt`. Returns whether it wrote. A child job's result
+    /// settles its `type: task` step through this: a step that already left
+    /// `running` (a timeout failed it, a cancellation cancelled it) or runs a
+    /// later attempt (spec 2026-12-09 § 4.5) is not overwritten by a stale
+    /// child. `child_attempt` is `COALESCE(parent_step_attempt, 0)`.
     pub async fn mark_completed_if_running(
         pool: &PgPool,
         job_id: Uuid,
         step_name: &str,
         output: Option<JsonValue>,
+        child_attempt: i32,
     ) -> Result<bool> {
         let r = sqlx::query(
             "UPDATE job_step SET status = 'completed', output = $1, completed_at = NOW() \
-             WHERE job_id = $2 AND step_name = $3 AND status = 'running'",
+             WHERE job_id = $2 AND step_name = $3 AND status = 'running' \
+               AND retry_attempt = $4",
         )
         .bind(output)
         .bind(job_id)
         .bind(step_name)
+        .bind(child_attempt)
         .execute(pool)
         .await
         .context("Failed to mark running step as completed")?;
@@ -1800,6 +1805,31 @@ impl JobStepRepo {
         .context("Failed to mark step as cancelled")?;
 
         Ok(())
+    }
+
+    /// [`Self::mark_cancelled`] for a `type: task` child's result: only
+    /// while the step is `running` at `child_attempt` (spec 2026-12-09
+    /// § 4.5), so recovery's cancel of a stale child never cancels the next
+    /// attempt. Returns whether it wrote.
+    pub async fn mark_cancelled_for_child(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        child_attempt: i32,
+    ) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE job_step \
+             SET status = 'cancelled', error_message = 'Job cancelled', completed_at = NOW() \
+             WHERE job_id = $1 AND step_name = $2 AND status = 'running' \
+               AND retry_attempt = $3",
+        )
+        .bind(job_id)
+        .bind(step_name)
+        .bind(child_attempt)
+        .execute(pool)
+        .await
+        .context("Failed to mark step as cancelled for its child")?;
+        Ok(r.rows_affected() == 1)
     }
 
     /// Find running steps assigned to any of the given (stale) workers.

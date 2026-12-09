@@ -137,6 +137,9 @@ impl Settlement {
         // cancellation cancelled it) is stale and must not overwrite it. The
         // `agent_tool` parse fallback above keeps its unguarded writes.
         let guarded = child_job.source_type != "agent_tool";
+        // The child's attempt (spec 2026-12-09 § 4.1): a child of an earlier
+        // attempt is stale and settles nothing. Unstamped = attempt 0.
+        let child_attempt = child_job.parent_step_attempt.unwrap_or(0);
         let written = if child_job.status == JobStatus::Completed.as_ref() {
             let output = child_job.output.clone();
             if guarded {
@@ -145,6 +148,7 @@ impl Settlement {
                     parent_job_id,
                     parent_step,
                     output,
+                    child_attempt,
                 )
                 .await?
             } else {
@@ -152,9 +156,19 @@ impl Settlement {
                 true
             }
         } else if child_job.status == JobStatus::Cancelled.as_ref() {
-            // Already guarded on `running`.
-            JobStepRepo::mark_cancelled(&self.pool, parent_job_id, parent_step).await?;
-            true
+            if guarded {
+                JobStepRepo::mark_cancelled_for_child(
+                    &self.pool,
+                    parent_job_id,
+                    parent_step,
+                    child_attempt,
+                )
+                .await?
+            } else {
+                // Already guarded on `running`.
+                JobStepRepo::mark_cancelled(&self.pool, parent_job_id, parent_step).await?;
+                true
+            }
         } else {
             let err = format!("Child job {} failed", child_job.job_id);
             if guarded {
