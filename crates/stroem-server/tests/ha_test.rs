@@ -1065,6 +1065,7 @@ async fn livez_fails_when_scheduler_stalled_but_readiness_holds() -> Result<()> 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json["checks"]["scheduler"], "stalled");
     assert_eq!(json["checks"]["recovery"], "ok");
+    assert_eq!(json["checks"]["retry_wake"], "ok");
     Ok(())
 }
 

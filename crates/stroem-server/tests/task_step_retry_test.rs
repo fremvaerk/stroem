@@ -2249,6 +2249,28 @@ const TR_MAIN_TASKS: &str = r#"
         retry:
           max_attempts: 3
           delay: 1h
+  pinned-and-retry:
+    flow:
+      a:
+        action: call-nightly
+      b:
+        action: call-main
+        retry:
+          max_attempts: 3
+          delay: 1h
+  retry-beside-deferred:
+    flow:
+      run:
+        action: call-main
+        retry:
+          max_attempts: 3
+          delay: 1h
+      first:
+        action: hello
+      d:
+        action: call-local
+        ref: "{{ 'release/' ~ '2.3' }}"
+        depends_on: [first]
 "#;
 
 async fn tr_fixture(task_step_retry: bool) -> Result<PinnedFixture> {
@@ -2823,11 +2845,14 @@ async fn beats_per_descendant_reconciled() -> Result<()> {
 #[tokio::test]
 async fn nothing_beats_outside_the_scope() -> Result<()> {
     let app = app_with(true).await?;
-    let hb = Arc::new(stroem_server::state::Heartbeat::default());
     let parent = execute(&app, "retry-three-steps").await?;
     schedule_retry(&app.pool, parent, "run", 1, -1).await?;
     app.state.settlement().advance(parent).await?;
-    assert_eq!(hb.beats(), 0);
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        1,
+        "no retry child"
+    );
     assert!(app.state.background_tasks.retry_wake_beat.age().is_none());
     Ok(())
 }
@@ -2983,7 +3008,11 @@ async fn a_permanent_pin_error_during_a_backoff_settles_the_job_and_propagates()
     assert_eq!(tick_once(&fx.state).await?, 1);
     assert_eq!(job(&fx.pool, mid).await?.status, "failed");
     assert_eq!(children(&fx.pool, mid).await?.len(), 1, "no retry child");
-    assert_ne!(step(&fx.pool, mid, "call").await?.status, "ready");
+    assert_eq!(
+        step(&fx.pool, mid, "call").await?.status,
+        "cancelled",
+        "nothing of a failed job may still start"
+    );
     assert_eq!(step(&fx.pool, top, "outer").await?.status, "failed");
     assert_eq!(job(&fx.pool, top).await?.status, "failed");
     assert_eq!(tick_once(&fx.state).await?, 0);
@@ -3111,10 +3140,103 @@ CREATE TRIGGER t19_fail BEFORE UPDATE ON job_step
         assert_ne!(step(&app.pool, kids[0].job_id, g).await?.status, "failed");
     }
     let run = step(&app.pool, parent, "run").await?;
-    assert_ne!(run.status, "ready", "{:?}", run.error_message);
+    assert_eq!(
+        (
+            run.status.as_str(),
+            job(&app.pool, parent).await?.status.as_str()
+        ),
+        ("cancelled", "cancelled"),
+        "the cancel reaches the step and the job: {:?}",
+        run.error_message
+    );
     assert_eq!(run.retry_attempt, 0);
     make_due(&app.pool, parent).await?;
     tick_once(&app.state).await?;
     assert_eq!(children(&app.pool, parent).await?.len(), 1, "no retry");
+    Ok(())
+}
+
+/// The child of `job_id`'s step `name`.
+async fn child_of(pool: &PgPool, job_id: Uuid, name: &str) -> Result<Uuid> {
+    Ok(children(pool, job_id)
+        .await?
+        .into_iter()
+        .find(|k| k.parent_step_name.as_deref() == Some(name))
+        .unwrap_or_else(|| panic!("no child of {name}"))
+        .job_id)
+}
+
+/// T18a (recovery Phase 4.5): re-advancing a stalled pinned child settles it
+/// and propagates to its parent, whose due retry row stays `ready`; the
+/// tick dispatches it.
+#[tokio::test]
+async fn phase_4_5_propagation_never_dispatches_a_retry() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let parent = execute_etl(&fx.router, "pinned-and-retry").await?;
+    let stalled = child_of(&fx.pool, parent, "a").await?;
+    let first_b = child_of(&fx.pool, parent, "b").await?;
+    fail_child_on(&fx.pool, &fx.state, first_b, "a").await?;
+    assert_eq!(step(&fx.pool, parent, "b").await?.retry_attempt, 1);
+    make_due(&fx.pool, parent).await?;
+    // The pinned child's steps finished, but nothing advanced it.
+    JobRepo::mark_running_if_pending_server(&fx.pool, stalled).await?;
+    for name in ["a", "b"] {
+        JobStepRepo::mark_completed(&fx.pool, stalled, name, Some(json!({}))).await?;
+    }
+    let listed: Vec<Uuid> = JobRepo::get_stalled_pinned_jobs(&fx.pool, None, 1000)
+        .await?
+        .into_iter()
+        .map(|j| j.job_id)
+        .collect();
+    assert_eq!(listed, vec![stalled], "Phase 4.5 selects the child only");
+
+    stroem_server::recovery::sweep_once(&fx.state).await?;
+    assert_eq!(job(&fx.pool, stalled).await?.status, "completed");
+    assert_eq!(step(&fx.pool, parent, "a").await?.status, "completed");
+    let b = step(&fx.pool, parent, "b").await?;
+    assert_eq!((b.status.as_str(), b.retry_attempt), ("ready", 1));
+    assert_eq!(children(&fx.pool, parent).await?.len(), 2);
+
+    assert_eq!(tick_once(&fx.state).await?, 1);
+    assert_eq!(children(&fx.pool, parent).await?.len(), 3);
+    assert_eq!(step(&fx.pool, parent, "b").await?.status, "running");
+    Ok(())
+}
+
+/// T18a (recovery Phase 4.6): re-advancing a job for its stranded deferred
+/// row resolves and dispatches that row, and leaves the job's due retry row
+/// `ready`; the tick dispatches it.
+#[tokio::test]
+async fn phase_4_6_never_dispatches_a_retry() -> Result<()> {
+    let fx = tr_fixture(true).await?;
+    let parent = execute_etl(&fx.router, "retry-beside-deferred").await?;
+    let first_run = child_of(&fx.pool, parent, "run").await?;
+    fail_child_on(&fx.pool, &fx.state, first_run, "a").await?;
+    assert_eq!(step(&fx.pool, parent, "run").await?.retry_attempt, 1);
+    make_due(&fx.pool, parent).await?;
+    // `first` finished and the cascade promoted `d`, then the advance died.
+    JobStepRepo::mark_completed(&fx.pool, parent, "first", Some(json!({}))).await?;
+    sqlx::query(
+        "UPDATE job_step SET status = 'ready', ready_at = NOW() - INTERVAL '1 day' \
+         WHERE job_id = $1 AND step_name = 'd'",
+    )
+    .bind(parent)
+    .execute(&fx.pool)
+    .await?;
+    let older_than = fx.state.config.recovery.unmatched_step_timeout_secs as f64;
+    let listed =
+        JobRepo::get_jobs_with_stranded_deferred_steps(&fx.pool, older_than, None, 1000).await?;
+    assert_eq!(listed, vec![parent], "Phase 4.6 selects the job");
+
+    stroem_server::recovery::sweep_once(&fx.state).await?;
+    let d = step(&fx.pool, parent, "d").await?;
+    assert_eq!(d.status, "running", "{:?}", d.error_message);
+    let run = step(&fx.pool, parent, "run").await?;
+    assert_eq!((run.status.as_str(), run.retry_attempt), ("ready", 1));
+    assert_eq!(children(&fx.pool, parent).await?.len(), 2, "d's child only");
+
+    assert_eq!(tick_once(&fx.state).await?, 1);
+    assert_eq!(children(&fx.pool, parent).await?.len(), 3);
+    assert_eq!(step(&fx.pool, parent, "run").await?.status, "running");
     Ok(())
 }
