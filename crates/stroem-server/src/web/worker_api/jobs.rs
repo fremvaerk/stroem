@@ -650,9 +650,9 @@ async fn release_or_fail_claim(
 /// Its own task, like [`select_pinned_claim_configs`]: terminal handling can
 /// wait on the job's pin, and a worker that hangs up must not drop it half
 /// way — every step is terminal by then, so no later claim comes back to the
-/// job. The `[claim]` line goes to the job log only while terminal handling
-/// has not run: after it the log is closed and archived, and a late line
-/// would reopen it (a `ready` agent row under a long-finished job).
+/// job. The diagnostic goes to tracing only, never to the job log: terminal
+/// handling (this task's, or a concurrent one) closes and archives that log,
+/// and a late line would reopen it.
 async fn cancel_claim_of_terminal_job(
     state: &Arc<AppState>,
     step: &JobStepRow,
@@ -673,13 +673,11 @@ async fn cancel_claim_of_terminal_job(
         if outcome != ReleaseOutcome::Cancelled {
             return anyhow::Ok(());
         }
-        let line =
-            format!("[claim] Step '{step_name}' was claimed after the job ended; step cancelled");
-        match JobRepo::terminal_handling_claimed(&state.pool, job_id).await {
-            Ok(false) => state.append_server_log(job_id, &line).await,
-            Ok(true) => tracing::info!(job_id = %job_id, "{}", line),
-            Err(e) => tracing::warn!(job_id = %job_id, "{}: {:#}", line, e),
-        }
+        tracing::info!(
+            job_id = %job_id,
+            step = %step_name,
+            "step claimed after its job ended; step cancelled"
+        );
         if let Err(e) = state.settlement().step_settled(job_id, &step_name).await {
             tracing::error!(job_id = %job_id, "settle after cancelled claim: {:#}", e);
         }

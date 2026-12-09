@@ -785,7 +785,12 @@ async fn late_claim_after_terminal_handling_leaves_the_log_alone() -> Result<()>
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{body}");
-    assert!(JobRepo::terminal_handling_claimed(&app.pool, job_id).await?);
+    let handled: bool =
+        sqlx::query_scalar("SELECT metrics_recorded_at IS NOT NULL FROM job WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_one(&app.pool)
+            .await?;
+    assert!(handled, "terminal handling ran");
 
     sqlx::query(
         "UPDATE job_step SET status = 'ready', worker_id = NULL, started_at = NULL, \

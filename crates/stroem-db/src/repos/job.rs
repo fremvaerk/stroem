@@ -1095,19 +1095,6 @@ impl JobRepo {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Whether the job's terminal handling has been claimed (its
-    /// `metrics_recorded_at` is set): its log may already be closed and
-    /// archived. A missing job counts as handled.
-    pub async fn terminal_handling_claimed(pool: &PgPool, job_id: Uuid) -> Result<bool> {
-        let claimed: Option<bool> =
-            sqlx::query_scalar("SELECT metrics_recorded_at IS NOT NULL FROM job WHERE job_id = $1")
-                .bind(job_id)
-                .fetch_optional(pool)
-                .await
-                .context("read terminal-handling claim")?;
-        Ok(claimed.unwrap_or(true))
-    }
-
     /// Live (`pending`/`running`) `type: task` children whose parent step is
     /// no longer `running` — a timeout failed it, or the child was inserted
     /// after that — at most `limit`, oldest first. Recovery cancels them.
