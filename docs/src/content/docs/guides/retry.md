@@ -330,11 +330,11 @@ On success (before exhausting retries), `on_success` hooks fire normally.
 
 ### Retry + cancellation
 
-When a job is cancelled, its steps are not retried, whatever retry budget they have left. A step that a worker runs is stopped and ends `failed`. A `type: task` step or a `for_each` step that is running ends `cancelled`. This also applies to a child job that the server cancels when its parent `type: task` step times out.
+When a job is cancelled, its steps are not retried, whatever retry budget they have left. A step that a worker runs is stopped and ends `failed` (or `completed`, if it finished before the worker saw the cancellation). A running `type: task` step, and the row of a running `for_each` step, end `cancelled`. This also applies to a child job that the server cancels when its parent `type: task` step times out.
 
 ### Retry + task actions
 
-`retry:` has **no effect** on a step whose action is `type: task`, whether you set it on the step or on the `type: task` action. The step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. `stroem validate` gives a warning for `retry:` in both places when it can see that the action is `type: task`. It cannot see this for a step with `ref:` or for a library action: the server reads those actions when it creates the job, and it ignores their retry budget there.
+`retry:` has **no effect** on a step whose action is `type: task`, whether you set it on the step or on the `type: task` action. The step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. `stroem validate` gives a warning for `retry:` in both places. The warning uses the local definition of the action. For a step with `ref:` or for a library action, the action that runs can have another type: the server reads it when it creates the job (for a templated `ref:`, when the step becomes ready), and it ignores the retry budget only if that action is `type: task`.
 
 The task-level `retry:` of the child task also has no effect while that task runs as a child job: only a top-level job is retried.
 

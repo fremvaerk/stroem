@@ -387,7 +387,7 @@ When the `deploy` task's `cleanup` step becomes ready, the server creates a chil
 - Self-referencing tasks are rejected at validation time (with `ref`, the same task at another commit is allowed)
 - Maximum nesting depth of 10 levels prevents infinite recursion
 - Input templates are rendered server-side before creating the child job
-- `retry` has no effect, on the action or on a step that uses it (validation warns for a local action; a step with `ref:` is not checked). See [Retry + task actions](/guides/retry/#retry--task-actions)
+- `retry` has no effect, on the action or on a step that uses it (validation warns, based on the local action definition). See [Retry + task actions](/guides/retry/#retry--task-actions)
 
 ### Parent-child relationship
 
