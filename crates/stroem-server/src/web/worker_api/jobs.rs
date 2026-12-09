@@ -646,39 +646,47 @@ async fn release_or_fail_claim(
 /// not run. `release_claim` takes the job row `FOR SHARE` and, for a terminal
 /// job, cancels this step and every pending/ready/suspended sibling; then
 /// terminal handling runs (the drain gate sees no claimed step any more).
+///
+/// Its own task, like [`select_pinned_claim_configs`]: terminal handling can
+/// wait on the job's pin, and a worker that hangs up must not drop it half
+/// way — every step is terminal by then, so no later claim comes back to the
+/// job. The `[claim]` line goes to the job log only while terminal handling
+/// has not run: after it the log is closed and archived, and a late line
+/// would reopen it (a `ready` agent row under a long-finished job).
 async fn cancel_claim_of_terminal_job(
     state: &Arc<AppState>,
     step: &JobStepRow,
     claim: ClaimIdentity,
 ) -> Result<Response, AppError> {
-    let outcome = JobStepRepo::release_claim(
-        &state.pool,
-        step.job_id,
-        &step.step_name,
-        claim,
-        chrono::Duration::zero(),
-        MAX_PIN_RELEASES,
-    )
-    .await
-    .context("cancel claim of a terminal job")?;
-    if outcome == ReleaseOutcome::Cancelled {
-        state
-            .append_server_log(
-                step.job_id,
-                &format!(
-                    "[claim] Step '{}' was claimed after the job ended; step cancelled",
-                    step.step_name
-                ),
-            )
-            .await;
-        if let Err(e) = state
-            .settlement()
-            .step_settled(step.job_id, &step.step_name)
-            .await
-        {
-            tracing::error!(job_id = %step.job_id, "settle after cancelled claim: {:#}", e);
+    let (state, job_id, step_name) = (Arc::clone(state), step.job_id, step.step_name.clone());
+    tokio::spawn(async move {
+        let outcome = JobStepRepo::release_claim(
+            &state.pool,
+            job_id,
+            &step_name,
+            claim,
+            chrono::Duration::zero(),
+            MAX_PIN_RELEASES,
+        )
+        .await
+        .context("cancel claim of a terminal job")?;
+        if outcome != ReleaseOutcome::Cancelled {
+            return anyhow::Ok(());
         }
-    }
+        let line =
+            format!("[claim] Step '{step_name}' was claimed after the job ended; step cancelled");
+        match JobRepo::terminal_handling_claimed(&state.pool, job_id).await {
+            Ok(false) => state.append_server_log(job_id, &line).await,
+            Ok(true) => tracing::info!(job_id = %job_id, "{}", line),
+            Err(e) => tracing::warn!(job_id = %job_id, "{}: {:#}", line, e),
+        }
+        if let Err(e) = state.settlement().step_settled(job_id, &step_name).await {
+            tracing::error!(job_id = %job_id, "settle after cancelled claim: {:#}", e);
+        }
+        anyhow::Ok(())
+    })
+    .await
+    .context("cancel claim of a terminal job: task")??;
     Ok(Json(ClaimResponse::no_work()).into_response())
 }
 

@@ -765,3 +765,39 @@ async fn claim_of_a_cancelled_jobs_retry_does_not_run_it() -> Result<()> {
     assert!(handled, "terminal handling ran");
     Ok(())
 }
+
+/// A `ready` row under a job whose terminal handling already ran (an agent
+/// step a late tool result put back to `ready`): its claim cancels the row,
+/// and does not write to the job log, which is closed and archived.
+#[tokio::test]
+async fn late_claim_after_terminal_handling_leaves_the_log_alone() -> Result<()> {
+    let app = app().await?;
+    let job_id = execute(&app, "retrying-child").await?;
+    let worker = register_worker(&app.router, &["script"]).await;
+    let claimed = claim_once(&app.router, &worker).await;
+    assert_eq!(claimed["job_id"], json!(job_id.to_string()), "{claimed}");
+    app.state.settlement().cancel(job_id).await?;
+    let (st, body) = worker_req(
+        &app.router,
+        "POST",
+        &format!("/worker/jobs/{job_id}/steps/work/complete"),
+        Some(json!({"exit_code": -1, "error": "Process killed (job cancelled)"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert!(JobRepo::terminal_handling_claimed(&app.pool, job_id).await?);
+
+    sqlx::query(
+        "UPDATE job_step SET status = 'ready', worker_id = NULL, started_at = NULL, \
+         completed_at = NULL, retry_at = NULL WHERE job_id = $1 AND step_name = 'work'",
+    )
+    .bind(job_id)
+    .execute(&app.pool)
+    .await?;
+    let claimed = claim_once(&app.router, &worker).await;
+    assert!(claimed["job_id"].is_null(), "{claimed}");
+    assert_eq!(step(&app.pool, job_id, "work").await?.status, "cancelled");
+    let log = job_log_text(&app.pool, &app.state, job_id).await;
+    assert!(!log.contains("[claim]"), "{log}");
+    Ok(())
+}

@@ -312,6 +312,68 @@ async fn pin_release_after_cancel_settles_step_and_siblings() -> anyhow::Result<
     Ok(())
 }
 
+/// The claim of a terminal job's step settles the job in its own task: the
+/// worker can hang up while terminal handling waits for the job's pin, and
+/// the job still finishes (its steps are all terminal, so no later claim
+/// would come back to it).
+#[tokio::test]
+async fn claim_of_terminal_job_settles_after_the_worker_hangs_up() -> anyhow::Result<()> {
+    let fx = claim_fixture().await?;
+    let job_id = claim_execute(&fx.router, "etl", "pinned-pair").await;
+    // A pinned job (a ref'd trigger's job, say): terminal handling resolves
+    // the job's own config at its pin.
+    sqlx::query("UPDATE job SET git_ref = 'release/2.3', revision = $2 WHERE job_id = $1")
+        .bind(job_id)
+        .bind(&fx.commits.etl_release)
+        .execute(&fx.pool)
+        .await?;
+    assert!(JobRepo::cancel(&fx.pool, job_id).await?);
+
+    let replica = claim_replica_with_warm_tree(&fx).await?;
+    let pins = replica.state.workspaces.pins();
+    let worker = register_worker(&replica.router, &["script"]).await;
+    let hold = pins.hold_loads_for_test();
+    {
+        let mut claim = Box::pin(claim_status(&replica.router, &worker));
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            tokio::select! {
+                answered = &mut claim => panic!("answered while the load was held: {answered:?}"),
+                () = async {
+                    while hold.entered() == 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                } => {}
+            }
+        })
+        .await
+        .expect("terminal handling reaches the job's pin load");
+        // `claim` drops here: the worker's request is gone.
+    }
+    for s in JobStepRepo::get_steps_for_job(&fx.pool, job_id).await? {
+        assert_eq!(s.status, "cancelled", "step {}", s.step_name);
+    }
+
+    drop(hold);
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let handled: bool = sqlx::query_scalar(
+                "SELECT metrics_recorded_at IS NOT NULL FROM job WHERE job_id = $1",
+            )
+            .bind(job_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+            if handled {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("terminal handling finished without the worker");
+    Ok(())
+}
+
 #[tokio::test]
 async fn pin_release_before_cancel_leaves_nothing_claimable() -> anyhow::Result<()> {
     let fx = claim_fixture().await?;
