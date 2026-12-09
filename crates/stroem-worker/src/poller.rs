@@ -2882,10 +2882,14 @@ mod tests {
             // At most 10 s; without a flush the precondition asserts fail.
             let script = format!(
                 "{early}echo '{EARLY_LINES_SENT}'\n\
-                 i=0; while [ ! -e '{gate}' ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n\
-                 {late}",
-                gate = gate.display()
+                 i=0; while [ ! -e \"$GATE\" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done\n\
+                 {late}"
             );
+            let mut step = make_step(Uuid::new_v4(), &script);
+            step.action_spec = Some(stroem_common::secret::Secret::new(serde_json::json!({
+                "script": script,
+                "env": {"GATE": gate.to_string_lossy()},
+            })));
             let client = Arc::new(ServerClient::new(
                 &mock_server.uri(),
                 "test-token",
@@ -2898,7 +2902,7 @@ mod tests {
                 client,
                 Arc::new(StepExecutor::new()),
                 ws_cache,
-                make_step(Uuid::new_v4(), &script),
+                step,
                 Uuid::new_v4(),
                 #[cfg(feature = "agent")]
                 None,
