@@ -58,6 +58,7 @@ fn make_step(job_id: Uuid, step_name: &str, status: &str) -> NewJobStep {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }
 }
 

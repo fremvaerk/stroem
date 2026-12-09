@@ -563,6 +563,7 @@ fn phase_placeholders(
                     // A deferred placeholder's instances are deferred too; each
                     // is resolved with its own `each` (spec 2026-10-15 § 5.4).
                     ref_template: r.ref_template.clone(),
+                    input_template: None,
                 }
             })
             .collect();
@@ -942,6 +943,7 @@ mod tests {
             source_job_id: None,
             restart_from_step: None,
             restart_from_steps: None,
+            parent_step_attempt: None,
         }
     }
 

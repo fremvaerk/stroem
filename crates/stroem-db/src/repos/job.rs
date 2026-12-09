@@ -15,7 +15,7 @@ const MAX_TASK_DEPTH: i32 = 10;
 /// `concat!` it into a `&'static str`, which sqlx accepts as SQL directly.
 macro_rules! job_columns {
     () => {
-        "job_id, workspace, task_name, mode, input, output, status, source_type, source_id, worker_id, revision, created_at, started_at, completed_at, log_path, parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder"
+        "job_id, workspace, task_name, mode, input, output, status, source_type, source_id, worker_id, revision, created_at, started_at, completed_at, log_path, parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder, parent_step_attempt"
     };
 }
 const JOB_COLUMNS: &str = job_columns!();
@@ -66,6 +66,10 @@ pub struct JobRow {
     /// For a pinned job, the task's `folder` in the pinned config (`None` = no
     /// folder). The pinned job's ACL folder (§ 7.8).
     pub task_folder: Option<String>,
+    /// For a `type: task` child: the `retry_attempt` of the parent step row
+    /// it was created for (migration 056, spec 2026-12-09 § 4.1). `None` for
+    /// every other job and for an unstamped child, which counts as attempt 0.
+    pub parent_step_attempt: Option<i32>,
 }
 
 impl JobRow {
@@ -102,6 +106,7 @@ impl JobRow {
             restart_from_steps: None,
             git_ref: None,
             task_folder: None,
+            parent_step_attempt: None,
         }
     }
 }

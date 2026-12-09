@@ -351,7 +351,7 @@ failure is only in `error_message`.
   cancel of a stale child would cancel the next attempt's step.
 - **Child `failed`:** `fail_or_retry` through `Settlement::step_failed`
   (§ 4.4) with `expected_attempt = $child_attempt` on the locked row, so the `[retry]` / exhausted lines go to the parent's server log as
-  for any step. `RetryScheduled` → start the wake-up (§ 4.6); `Failed` →
+  for any step. `RetryScheduled` → no advance, the row waits for the retry loop (§ 4.6); `Failed` →
   advance the parent; `NotApplied` → log "child result not applied", advance.
 - **`agent_tool` children:** unchanged.
 

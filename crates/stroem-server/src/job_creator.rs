@@ -925,6 +925,7 @@ pub(crate) fn build_step(
         task_ref: task_pin.as_ref().map(|p| p.git_ref.clone()),
         task_revision: task_pin.map(|p| p.commit),
         ref_template: None,
+        input_template: None,
     }
 }
 
@@ -1205,6 +1206,7 @@ fn deferred_row(
         task_ref: None,
         task_revision: None,
         ref_template: Some(template.to_string()),
+        input_template: None,
     })
 }
 

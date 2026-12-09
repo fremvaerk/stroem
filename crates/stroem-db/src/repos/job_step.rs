@@ -9,7 +9,7 @@ use uuid::Uuid;
 /// `concat!` it into a `&'static str`, which sqlx accepts as SQL directly.
 macro_rules! step_columns {
     () => {
-        "job_id, step_name, action_name, action_type, action_image, action_spec, input, output, status, worker_id, started_at, completed_at, error_message, required_ability, required_tags, runner, timeout_secs, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, agent_state, suspended_at, retry_attempt, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, retry_history, retry_at, action_workspace, action_revision, carried_over, skip_reason, action_ref, task_workspace, task_ref, task_revision, pin_releases, ref_template"
+        "job_id, step_name, action_name, action_type, action_image, action_spec, input, output, status, worker_id, started_at, completed_at, error_message, required_ability, required_tags, runner, timeout_secs, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, agent_state, suspended_at, retry_attempt, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, retry_history, retry_at, action_workspace, action_revision, carried_over, skip_reason, action_ref, task_workspace, task_ref, task_revision, pin_releases, ref_template, input_template"
     };
 }
 
@@ -82,6 +82,11 @@ pub struct JobStepRow {
     /// The `ref:` template of a flow step created deferred (spec
     /// 2026-10-15 § 5.1). Kept after resolution, for display.
     pub ref_template: Option<String>,
+    /// The step's input at row creation (migration 056), written only while
+    /// the server switch `task_step_retry` is on. A `type: task` row with a
+    /// template is eligible for retry; dispatch renders
+    /// `COALESCE(input_template, input)` (spec 2026-12-09 § 4.3).
+    pub input_template: Option<JsonValue>,
 }
 
 impl JobStepRow {
@@ -132,6 +137,7 @@ impl JobStepRow {
             task_revision: None,
             pin_releases: 0,
             ref_template: None,
+            input_template: None,
         }
     }
 }
@@ -177,6 +183,8 @@ pub struct NewJobStep {
     pub task_revision: Option<String>,
     /// See [`JobStepRow::ref_template`].
     pub ref_template: Option<String>,
+    /// See [`JobStepRow::input_template`].
+    pub input_template: Option<JsonValue>,
 }
 
 /// Bind parameters for a single row in the batch INSERT inside [`JobStepRepo::create_steps_tx`].
@@ -214,6 +222,7 @@ struct StepInsertRow {
     task_ref: Option<String>,
     task_revision: Option<String>,
     ref_template: Option<String>,
+    input_template: Option<JsonValue>,
 }
 
 /// A stale running step with its job info for recovery.
@@ -286,6 +295,11 @@ pub struct Seed {
     pub skip_reason: Option<String>,
 }
 
+/// Rows per `INSERT` statement in [`JobStepRepo::create_steps_tx`]. At 31
+/// bound parameters a row, 1 000 rows stay well below Postgres's 65 535
+/// bind-parameter limit (spec 2026-12-09 § 4.3, "Batch insert capacity").
+pub const STEP_INSERT_CHUNK: usize = 1000;
+
 /// Repository for job step operations
 pub struct JobStepRepo;
 
@@ -346,17 +360,29 @@ pub enum ReleaseOutcome {
 impl JobStepRepo {
     /// Create steps for a job (batch insert)
     pub async fn create_steps(pool: &PgPool, steps: &[NewJobStep]) -> Result<()> {
-        Self::create_steps_tx(pool, steps).await
+        let mut tx = pool.begin().await.context("begin create_steps")?;
+        Self::create_steps_tx(&mut tx, steps).await?;
+        tx.commit().await.context("commit create_steps")?;
+        Ok(())
     }
 
-    /// Create steps for a job, accepting a generic executor.
+    /// Create steps for a job on one connection, in statements of at most
+    /// [`STEP_INSERT_CHUNK`] rows.
     ///
-    /// Use this variant inside transactions. The `pool`-based [`create_steps`]
-    /// delegates here.
-    pub async fn create_steps_tx<'e, E>(executor: E, steps: &[NewJobStep]) -> Result<()>
-    where
-        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-    {
+    /// Use this variant inside a transaction, so a failure in a later
+    /// statement leaves no row. The `pool`-based [`create_steps`] opens one.
+    pub async fn create_steps_tx(
+        conn: &mut sqlx::PgConnection,
+        steps: &[NewJobStep],
+    ) -> Result<()> {
+        for chunk in steps.chunks(STEP_INSERT_CHUNK) {
+            Self::insert_steps_chunk(&mut *conn, chunk).await?;
+        }
+        Ok(())
+    }
+
+    /// One `INSERT` statement for at most [`STEP_INSERT_CHUNK`] rows.
+    async fn insert_steps_chunk(conn: &mut sqlx::PgConnection, steps: &[NewJobStep]) -> Result<()> {
         if steps.is_empty() {
             return Ok(());
         }
@@ -364,13 +390,13 @@ impl JobStepRepo {
         // Build a batch insert query
         let mut query = String::from(
             r#"
-            INSERT INTO job_step (job_id, step_name, action_name, action_type, action_image, action_spec, input, status, required_ability, required_tags, runner, timeout_secs, ready_at, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, action_workspace, action_revision, action_ref, task_workspace, task_ref, task_revision, ref_template)
+            INSERT INTO job_step (job_id, step_name, action_name, action_type, action_image, action_spec, input, status, required_ability, required_tags, runner, timeout_secs, ready_at, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, action_workspace, action_revision, action_ref, task_workspace, task_ref, task_revision, ref_template, input_template)
             VALUES
             "#,
         );
 
         let mut rows: Vec<StepInsertRow> = Vec::new();
-        let cols_per_row = 30;
+        let cols_per_row = 31;
         for (i, step) in steps.iter().enumerate() {
             if i > 0 {
                 query.push_str(", ");
@@ -421,6 +447,7 @@ impl JobStepRepo {
                 task_ref: step.task_ref.clone(),
                 task_revision: step.task_revision.clone(),
                 ref_template: step.ref_template.clone(),
+                input_template: step.input_template.clone(),
             });
         }
 
@@ -457,10 +484,11 @@ impl JobStepRepo {
                 .bind(row.task_workspace)
                 .bind(row.task_ref)
                 .bind(row.task_revision)
-                .bind(row.ref_template);
+                .bind(row.ref_template)
+                .bind(row.input_template);
         }
 
-        q.execute(executor)
+        q.execute(&mut *conn)
             .await
             .context("Failed to create job steps")?;
         Ok(())

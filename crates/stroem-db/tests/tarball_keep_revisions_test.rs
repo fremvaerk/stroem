@@ -62,6 +62,7 @@ async fn cross_ws_step(pool: &PgPool, job_id: Uuid, owner: &str, owner_rev: &str
         retry_jitter: false,
         action_workspace: Some(owner.to_string()),
         action_revision: Some(owner_rev.to_string()),
+        input_template: None,
     };
     JobStepRepo::create_steps(pool, &[step]).await
 }
@@ -221,6 +222,7 @@ async fn pinned_step(
         task_ref: task.map(|t| t.1.to_string()),
         task_revision: task.map(|t| t.2.to_string()),
         ref_template: None,
+        input_template: None,
     };
     JobStepRepo::create_steps(pool, &[step]).await
 }
