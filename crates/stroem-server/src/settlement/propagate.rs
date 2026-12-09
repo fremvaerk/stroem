@@ -148,8 +148,7 @@ impl Settlement {
                 )
                 .await?
             } else {
-                JobStepRepo::mark_completed(&self.pool, parent_job_id, parent_step, output)
-                    .await?;
+                JobStepRepo::mark_completed(&self.pool, parent_job_id, parent_step, output).await?;
                 true
             }
         } else if child_job.status == JobStatus::Cancelled.as_ref() {

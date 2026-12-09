@@ -1435,14 +1435,17 @@ tasks:
     let config: WorkspaceConfig = serde_yaml::from_str(yaml).unwrap();
     let warnings = validate_workflow_config(&config).unwrap();
     assert!(
-        warnings.iter().any(|w| w.contains("step 'step-retry'")
-            && w.contains("retry on action type 'task'")),
+        warnings
+            .iter()
+            .any(|w| w.contains("step 'step-retry'") && w.contains("retry on action type 'task'")),
         "step-level: {warnings:?}"
     );
     assert!(
-        warnings.iter().any(|w| w.contains("Action 'run-cleanup-retrying'")
-            && w.contains("retry")
-            && w.contains("no effect")),
+        warnings
+            .iter()
+            .any(|w| w.contains("Action 'run-cleanup-retrying'")
+                && w.contains("retry")
+                && w.contains("no effect")),
         "action-level: {warnings:?}"
     );
     assert!(
