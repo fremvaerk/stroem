@@ -27,9 +27,10 @@ tokio::task_local! {
 /// progress that `f` reports through [`beat`].
 ///
 /// The first scope installs [`beat`] as the stroem-common render progress
-/// hook: every `vals` process call of a render inside the scope is one unit
-/// of progress (step input fields, defaults, JSON values, `when`,
-/// `for_each`, approval messages: spec § 4.6).
+/// hook: every render inside the scope, and every `vals` process call of a
+/// render, is one unit of progress (step input fields, defaults, JSON
+/// values, `ref:` templates, `when`, `for_each`, approval messages: spec
+/// § 4.6).
 pub async fn scope<F: Future>(beat: Arc<Heartbeat>, f: F) -> F::Output {
     static RENDER_HOOK: std::sync::Once = std::sync::Once::new();
     RENDER_HOOK.call_once(|| {
