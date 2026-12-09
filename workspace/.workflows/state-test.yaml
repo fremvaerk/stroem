@@ -13,24 +13,33 @@ actions:
 
   # STATE: / GLOBAL_STATE: lines printed well before the step ends: the worker
   # pushes logs every second, and these lines must still reach the snapshot.
+  # Values reach the shell only through env, never as rendered script source.
   emit-state-lines:
     type: script
     input:
       token: { type: string, required: true }
+    env:
+      TOKEN: "{{ input.token }}"
     script: |
       #!/bin/bash
       set -e
-      echo 'STATE: {"early_token": "{{ input.token }}"}'
-      echo 'GLOBAL_STATE: {"e2e_state_lines_token": "{{ input.token }}"}'
+      case "$TOKEN" in
+        ""|*[!A-Za-z0-9-]*) echo "token must match [A-Za-z0-9-]+" >&2; exit 1 ;;
+      esac
+      printf 'STATE: {"early_token": "%s"}\n' "$TOKEN"
+      printf 'GLOBAL_STATE: {"e2e_state_lines_token": "%s"}\n' "$TOKEN"
       sleep 2
       echo "EMIT_DONE"
 
   read-state-lines:
     type: script
+    env:
+      EARLY_STATE: "{% if state %}{{ state.early_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
+      EARLY_GLOBAL: "{% if global_state %}{{ global_state.e2e_state_lines_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
     script: |
       #!/bin/bash
-      echo "EARLY_STATE={% if state %}{{ state.early_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
-      echo "EARLY_GLOBAL={% if global_state %}{{ global_state.e2e_state_lines_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
+      printf 'EARLY_STATE=%s\n' "$EARLY_STATE"
+      printf 'EARLY_GLOBAL=%s\n' "$EARLY_GLOBAL"
 
 tasks:
   read-state:
