@@ -339,6 +339,30 @@ tasks:
           max_attempts: 3
           delay: 1s
 
+  # A retried task step with 1 vs 4 input fields that render through Tera
+  # (not a bare `{{ path }}`, which is read from the context directly).
+  retry-fields1:
+    flow:
+      run:
+        action: run-child
+        input:
+          f1: "v{{ 1 + 1 }}"
+        retry:
+          max_attempts: 3
+          delay: 1s
+  retry-fields4:
+    flow:
+      run:
+        action: run-child
+        input:
+          f1: "v{{ 1 + 1 }}"
+          f2: "v{{ 1 + 1 }}"
+          f3: "v{{ 1 + 1 }}"
+          f4: "v{{ 1 + 1 }}"
+        retry:
+          max_attempts: 3
+          delay: 1s
+
   # The step input fails to render at dispatch.
   render-fail:
     flow:
@@ -3343,11 +3367,12 @@ async fn beats_per_grandchild_created_in_a_retry_childs_initialisation() -> Resu
     let (_, one) = retry_child_beats(&app, "retry-fan1").await?;
     let (kid, three) = retry_child_beats(&app, "retry-fan").await?;
     assert_eq!(children(&app.pool, kid).await?.len(), 3);
-    // Per grandchild (7): its row dispatched (`dispatch.rs` task row), its
+    // Per grandchild (9): its row dispatched (`dispatch.rs` task row), its
     // flow step prepared and inserted (`job_creator.rs` flow step, insert
     // statement), its depth level read (`compute_depth`), and its own
-    // initialisation's dispatch round, deferred pass and task pass.
-    assert_beats_per_item(one, three, 2, 7);
+    // initialisation's dispatch round, deferred pass, task pass and cascade
+    // (`cascade::run`: one fixpoint pass and one promote pass).
+    assert_beats_per_item(one, three, 2, 9);
     Ok(())
 }
 
@@ -3371,8 +3396,11 @@ async fn beats_per_row_of_a_batch_that_fails_to_render() -> Result<()> {
             "{task}: no retry child"
         );
     }
-    // Per row (1): its dispatch (`dispatch.rs` task row), which fails it.
-    assert_beats_per_item(beats[0], beats[1], 1, 1);
+    // Per row (4): its dispatch (`dispatch.rs` task row), its input render
+    // (the render progress hook), and the cascade that its failure runs
+    // (`cascade::run`: one fixpoint pass and one promote pass). Every site
+    // is counted, so removing the task-row beat fails the bound.
+    assert_beats_per_item(beats[0], beats[1], 1, 4);
     Ok(())
 }
 
@@ -3446,8 +3474,9 @@ async fn beats_scale_with_the_file_fields_of_a_retry_child() -> Result<()> {
     let app = app_with(true).await?;
     let one = file_retry_beats(&app, "file-retry", &["data_file"]).await?;
     let two = file_retry_beats(&app, "file2-retry", &["data_file", "extra_file"]).await?;
-    // Per field (1): its attachment (`input_files/accept.rs`).
-    assert_beats_per_item(one, two, 1, 1);
+    // Per field (2): its attachment (`input_files/accept.rs`) and its
+    // input render (the render progress hook).
+    assert_beats_per_item(one, two, 1, 2);
     Ok(())
 }
 
@@ -3517,9 +3546,12 @@ async fn beats_per_task_dispatch_pass() -> Result<()> {
         let expected = if due_in > 0 { "ready" } else { "failed" };
         assert_eq!(step(&app.pool, parent, "run").await?.status, expected);
     }
-    // One more pass (`dispatch.rs` pass) and the row it fails (`dispatch.rs`
-    // task row): 2.
-    assert_beats_per_item(beats[0], beats[1], 1, 2);
+    // The due row adds (5): one more pass (`dispatch.rs` pass), the row it
+    // fails (`dispatch.rs` task row), the row's input render (the render
+    // progress hook) and the cascade of the failure (`cascade::run`: one
+    // fixpoint pass and one promote pass). Every site is counted, so
+    // removing the pass beat or the task-row beat fails the bound.
+    assert_beats_per_item(beats[0], beats[1], 1, 5);
     Ok(())
 }
 
@@ -3533,9 +3565,10 @@ async fn beats_per_approval_suspended_in_a_retry_childs_initialisation() -> Resu
     for g in ["g1", "g2", "g3"] {
         assert_eq!(step(&app.pool, kid, g).await?.status, "suspended");
     }
-    // Per approval (2): its flow step prepared (`job_creator.rs` flow
-    // step), its suspension (`dispatch.rs` approval row).
-    assert_beats_per_item(one, three, 2, 2);
+    // Per approval (3): its flow step prepared (`job_creator.rs` flow
+    // step), its suspension (`dispatch.rs` approval row) and its message
+    // render (the render progress hook).
+    assert_beats_per_item(one, three, 2, 3);
     Ok(())
 }
 
@@ -3550,9 +3583,10 @@ async fn beats_per_approval_suspended_and_announced_by_an_advance() -> Result<()
     for g in ["g1", "g2", "g3"] {
         assert_eq!(step(&app.pool, job_id, g).await?.status, "suspended");
     }
-    // Per approval (2): its suspension (`dispatch.rs` approval row) and its
-    // announcement (`settlement/mod.rs` on_suspended pass).
-    assert_beats_per_item(one, three, 2, 2);
+    // Per approval (3): its suspension (`dispatch.rs` approval row), its
+    // message render (the render progress hook) and its announcement
+    // (`settlement/mod.rs` on_suspended pass).
+    assert_beats_per_item(one, three, 2, 3);
     Ok(())
 }
 
@@ -3588,11 +3622,12 @@ async fn beats_per_descendant_reconciled() -> Result<()> {
     let app = app_with(true).await?;
     let one = reconcile_beats(&app, "plain", &["run"]).await?;
     let three = reconcile_beats(&app, "three-task-steps", &["a", "b", "c"]).await?;
-    // Per descendant (5): the advance that its propagation runs (a dispatch
-    // round, a deferred pass, a task pass) and at least two walk steps
+    // Per descendant (7): the advance that its propagation runs (a dispatch
+    // round, a deferred pass, a task pass, and the two passes of the
+    // cascade of its parent step's result) and at least two walk steps
     // (`settlement/mod.rs` reconcile: each propagation's advance walks the
     // remaining descendants again, so 3 descendants take 3 + 2 + 1 steps).
-    assert_beats_per_item(one, three, 2, 5);
+    assert_beats_per_item(one, three, 2, 7);
     Ok(())
 }
 
@@ -3607,9 +3642,9 @@ async fn beats_per_when_rendered_by_the_cascade() -> Result<()> {
     for c in ["c1", "c2", "c3", "c4"] {
         assert_eq!(step(&app.pool, job_id, c).await?.status, "ready");
     }
-    // Per row (1): its `when` render (`cascade.rs` promote phase); the
-    // promotion is one statement for all rows.
-    assert_beats_per_item(two, four, 2, 1);
+    // Per row (2): its `when` render (`cascade.rs` promote phase, and the
+    // render progress hook); the promotion is one statement for all rows.
+    assert_beats_per_item(two, four, 2, 2);
     Ok(())
 }
 
@@ -3624,10 +3659,11 @@ async fn beats_per_loop_rendered_by_the_cascade() -> Result<()> {
     for l in ["l1", "l2", "l3"] {
         assert_eq!(step(&app.pool, job_id, l).await?.status, "running");
     }
-    // Per loop (4): its `when` render and its `for_each` render
-    // (`cascade.rs` placeholder phase), its expansion (`cascade.rs` apply,
-    // one change) and its insert statement.
-    assert_beats_per_item(one, three, 2, 4);
+    // Per loop (6): its `when` render and its `for_each` render
+    // (`cascade.rs` placeholder phase, and the render progress hook for
+    // each), its expansion (`cascade.rs` apply, one change) and its insert
+    // statement.
+    assert_beats_per_item(one, three, 2, 6);
     Ok(())
 }
 
@@ -3720,7 +3756,37 @@ async fn beats_per_vals_call_of_a_render() -> Result<()> {
     }
     let one = renders(1).await?;
     let four = renders(4).await?;
-    // Per call (1): the render progress hook (`retry_wake::beat`).
+    // Per render of one `vals` call (2): the render progress hook
+    // (`retry_wake::beat`) after the `vals` process call and after the
+    // render itself.
+    assert_beats_per_item(one, four, 3, 2);
+    Ok(())
+}
+
+/// T18b (spec § 4.6): every render is a unit of progress, with or without
+/// `vals` (the render progress hook runs once per render): a retry whose
+/// step input has 4 template fields beats once more per field than one with
+/// 1 field.
+#[tokio::test]
+async fn beats_per_template_field_rendered_by_a_retry() -> Result<()> {
+    let app = app_with(true).await?;
+    let (one_kid, one) = retry_child_beats(&app, "retry-fields1").await?;
+    let (four_kid, four) = retry_child_beats(&app, "retry-fields4").await?;
+    let one_input = JobRepo::get(&app.pool, one_kid)
+        .await?
+        .expect("child")
+        .input;
+    let four_input = JobRepo::get(&app.pool, four_kid)
+        .await?
+        .expect("child")
+        .input;
+    assert_eq!(one_input, Some(json!({"f1": "v2"})));
+    assert_eq!(
+        four_input,
+        Some(json!({"f1": "v2", "f2": "v2", "f3": "v2", "f4": "v2"}))
+    );
+    // Per field (1): its render at the retry's dispatch (the render
+    // progress hook, `template::render_template_with`).
     assert_beats_per_item(one, four, 3, 1);
     Ok(())
 }
@@ -4165,12 +4231,13 @@ async fn beats_per_deferred_row_resolved() -> Result<()> {
         beats.push(beats_of(settlement.step_settled(job_id, "first")).await?);
         assert_eq!(children(&fx.pool, job_id).await?.len(), rows, "{task}");
     }
-    // Per row (12): its resolution (`deferred.rs` row, pin load, commit
-    // selection, row build, memo write), its dispatch (`dispatch.rs` task
-    // row), its child's creation (two flow steps, one insert statement) and
-    // the child's initialisation (a dispatch round, a deferred pass, a task
-    // pass).
-    assert_beats_per_item(beats[0], beats[1], 2, 12);
+    // Per row (15): its resolution (`deferred.rs` row, pin load, its `ref:`
+    // render through the render progress hook, commit selection, row build,
+    // memo write), its dispatch (`dispatch.rs` task row), its child's
+    // creation (two flow steps, one insert statement) and the child's
+    // initialisation (a dispatch round, a deferred pass, a task pass, and a
+    // cascade: `cascade::run`'s fixpoint pass and promote pass).
+    assert_beats_per_item(beats[0], beats[1], 2, 15);
     Ok(())
 }
 
@@ -4237,10 +4304,10 @@ async fn deferred_resolution_beats_scale_with_the_rows() -> Result<()> {
     let memo = [("etl", "release/2.3", release.as_str())];
     let one = deferred_pass_beats(&fx, "one-deferred", &memo).await?;
     let three = deferred_pass_beats(&fx, "three-deferred", &memo).await?;
-    // Per row (5): the row (`deferred.rs` row), its pin load
-    // (`ref_secret_set`), its commit selection, its row build, its memo
-    // write.
-    assert_beats_per_item(one, three, 2, 5);
+    // Per row (6): the row (`deferred.rs` row), its pin load
+    // (`ref_secret_set`), its `ref:` render (the render progress hook), its
+    // commit selection, its row build, its memo write.
+    assert_beats_per_item(one, three, 2, 6);
     Ok(())
 }
 
