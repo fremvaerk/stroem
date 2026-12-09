@@ -489,6 +489,10 @@ async fn handle_task_steps_pass(
 ) -> Result<bool> {
     let steps = JobStepRepo::get_steps_for_job(pool, job_id).await?;
     let job = JobRepo::get(pool, job_id).await?.context("Job not found")?;
+    // Read once with the rows (task step retry spec § 4.2): a row at
+    // `retry_attempt > 0` is due when its `retry_at` is not after this.
+    let db_now = JobStepRepo::db_clock(pool).await?;
+    let in_retry_scope = crate::retry_wake::in_scope();
     let mut failed_any = false;
 
     let job_ctx = JobContext {
@@ -506,6 +510,23 @@ async fn handle_task_steps_pass(
         if step.status != StepStatus::Ready.as_ref() || step.action_type != "task" {
             continue;
         }
+        // A `for_each` placeholder never gets a child: only the timeout bug
+        // before Phase A could leave one `ready` (task step retry spec § 4.2).
+        if step.for_each_expr.is_some() {
+            continue;
+        }
+        // A retry (`retry_attempt > 0`) is created only by the retry loop
+        // (`retry_wake`, spec § 4.6), and only once due. Attempt 0 ignores
+        // `retry_at`: there it is only a task-level retry job's delay, which a
+        // task row does not honour (spec § 4.2, due rule).
+        if step.retry_attempt > 0
+            && (!in_retry_scope || step.retry_at.is_some_and(|due| due > db_now))
+        {
+            continue;
+        }
+        // The attempt this dispatcher works for: every write below is
+        // conditioned on it.
+        let observed_attempt = step.retry_attempt;
         // The task stamp this dispatcher works with: the row's (stamped at
         // creation, or by an earlier dispatch), else the one a templated ref
         // stamps below. Every write of this pass is conditioned on it.
@@ -537,11 +558,7 @@ async fn handle_task_steps_pass(
                 snapshots,
                 &[],
                 None,
-                Some((
-                    StepStatus::Ready,
-                    stamp_cols(&task_stamp),
-                    step.retry_attempt,
-                )),
+                Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
             )
             .await?;
             continue;
@@ -565,11 +582,7 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &[],
                         None,
-                        Some((
-                            StepStatus::Ready,
-                            stamp_cols(&task_stamp),
-                            step.retry_attempt,
-                        )),
+                        Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
                     )
                     .await?;
                     continue;
@@ -593,11 +606,7 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &[],
                         None,
-                        Some((
-                            StepStatus::Ready,
-                            stamp_cols(&task_stamp),
-                            step.retry_attempt,
-                        )),
+                        Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
                     )
                     .await?;
                     continue;
@@ -625,8 +634,11 @@ async fn handle_task_steps_pass(
         //    § 7.3 — never inferred from the parent job), else today's live
         //    resolution.
         // Spec 2026-10-15 § 5.6: an unstamped step whose action carries a
-        // templated `ref:` is resolved now, and stamped.
-        if task_stamp.is_none() {
+        // templated `ref:` is resolved now, and stamped. Only at attempt 0
+        // (task step retry spec § 4.9): attempt 0's claim came after its ref
+        // was resolved, so a retry that finds no stamp resolved to "no ref",
+        // and stays unpinned.
+        if task_stamp.is_none() && observed_attempt == 0 {
             if let Some(template) = action_spec
                 .get("ref")
                 .and_then(|v| v.as_str())
@@ -661,11 +673,7 @@ async fn handle_task_steps_pass(
                             snapshots,
                             &scrub,
                             withheld.as_deref(),
-                            Some((
-                                StepStatus::Ready,
-                                stamp_cols(&task_stamp),
-                                step.retry_attempt,
-                            )),
+                            Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
                         )
                         .await?;
                         continue;
@@ -694,11 +702,7 @@ async fn handle_task_steps_pass(
                     snapshots,
                     &scrub,
                     None,
-                    Some((
-                        StepStatus::Ready,
-                        stamp_cols(&task_stamp),
-                        step.retry_attempt,
-                    )),
+                    Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
                 )
                 .await?;
                 continue;
@@ -707,66 +711,69 @@ async fn handle_task_steps_pass(
         let t_cfg: &WorkspaceConfig = resolved.config(base_cfg);
         scrub.extend(crate::workspace_set::collect_config_secret_values(t_cfg));
 
-        // Render step input templates (S6, `context_value` above)
-        let rendered_input = if let Some(ref input) = step.input {
-            if let Some(input_map) = input.as_object() {
-                if input_map.is_empty() {
-                    serde_json::json!({})
-                } else {
-                    let map: HashMap<String, serde_json::Value> = input_map
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    // Bucket C lands in task T's input: T's schema decides
-                    // which fields are `json` (spec 2026-10-06-json-input-type D6).
-                    match render_input_typed_with_files(
-                        &map,
-                        Some(&resolved.task.input),
-                        context_value,
-                        &snapshots.files,
-                    ) {
-                        Ok(rendered) => rendered,
-                        Err(e) => {
-                            let err = format!(
-                                "Failed to render input for task step '{}': {:#}",
-                                step.step_name, e
-                            );
-                            // Bucket C (caller-side): this is the CALLER's own
-                            // input rendering in the CALLER's own context, never
-                            // the owner's — never withheld, whatever O/T are.
-                            // (No origin marker needed here: this branch
-                            // renders only the caller's step input in the
-                            // caller's own context, so the phase alone
-                            // already identifies the origin for THIS render
-                            // call — unlike the owner-side branches (a)/(b)/(c)
-                            // below, which is why those need typed markers.)
-                            failed_any |= fail_task_step(
-                                pool,
-                                job_id,
-                                &step.step_name,
-                                &err,
-                                task,
-                                workspace_config,
-                                snapshots,
-                                &scrub,
-                                None,
-                                Some((
-                                    StepStatus::Ready,
-                                    stamp_cols(&task_stamp),
-                                    step.retry_attempt,
-                                )),
-                            )
-                            .await?;
-                            continue;
+        // Render step input templates (S6, `context_value` above): the row's
+        // input template when it has one (task step retry spec § 4.3), never
+        // the display copy that an earlier attempt's claim overwrote.
+        let rendered_input =
+            if let Some(input) = step.input_template.as_ref().or(step.input.as_ref()) {
+                if let Some(input_map) = input.as_object() {
+                    if input_map.is_empty() {
+                        serde_json::json!({})
+                    } else {
+                        let map: HashMap<String, serde_json::Value> = input_map
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect();
+                        // Bucket C lands in task T's input: T's schema decides
+                        // which fields are `json` (spec 2026-10-06-json-input-type D6).
+                        match render_input_typed_with_files(
+                            &map,
+                            Some(&resolved.task.input),
+                            context_value,
+                            &snapshots.files,
+                        ) {
+                            Ok(rendered) => rendered,
+                            Err(e) => {
+                                let err = format!(
+                                    "Failed to render input for task step '{}': {:#}",
+                                    step.step_name, e
+                                );
+                                // Bucket C (caller-side): this is the CALLER's own
+                                // input rendering in the CALLER's own context, never
+                                // the owner's — never withheld, whatever O/T are.
+                                // (No origin marker needed here: this branch
+                                // renders only the caller's step input in the
+                                // caller's own context, so the phase alone
+                                // already identifies the origin for THIS render
+                                // call — unlike the owner-side branches (a)/(b)/(c)
+                                // below, which is why those need typed markers.)
+                                failed_any |= fail_task_step(
+                                    pool,
+                                    job_id,
+                                    &step.step_name,
+                                    &err,
+                                    task,
+                                    workspace_config,
+                                    snapshots,
+                                    &scrub,
+                                    None,
+                                    Some((
+                                        StepStatus::Ready,
+                                        stamp_cols(&task_stamp),
+                                        observed_attempt,
+                                    )),
+                                )
+                                .await?;
+                                continue;
+                            }
                         }
                     }
+                } else {
+                    serde_json::json!({})
                 }
             } else {
                 serde_json::json!({})
-            }
-        } else {
-            serde_json::json!({})
-        };
+            };
 
         // 4. Action-level defaults from the PERSISTED action_spec (never a live
         //    lookup), rendered with O's live secrets. Keys it adds are bucket D.
@@ -788,11 +795,7 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &scrub,
                         None,
-                        Some((
-                            StepStatus::Ready,
-                            stamp_cols(&task_stamp),
-                            step.retry_attempt,
-                        )),
+                        Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
                     )
                     .await?;
                     continue;
@@ -844,11 +847,7 @@ async fn handle_task_steps_pass(
                         snapshots,
                         &scrub,
                         persist_override.as_deref(),
-                        Some((
-                            StepStatus::Ready,
-                            stamp_cols(&task_stamp),
-                            step.retry_attempt,
-                        )),
+                        Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
                     )
                     .await?;
                     continue;
@@ -912,54 +911,41 @@ async fn handle_task_steps_pass(
                     snapshots,
                     &scrub,
                     persist_override.as_deref(),
-                    Some((
-                        StepStatus::Ready,
-                        stamp_cols(&task_stamp),
-                        step.retry_attempt,
-                    )),
+                    Some((StepStatus::Ready, stamp_cols(&task_stamp), observed_attempt)),
                 )
                 .await?;
                 continue;
             }
         };
 
-        // The dispatch claim: one dispatcher moves the step `ready` → `running`,
-        // and only while its task stamp is the one this pass resolved with
-        // (`None`: unstamped). A dispatcher that lost — another one claimed
-        // or failed the step, or stamped a pin after this one resolved
-        // without one — writes nothing more and creates no child. Failures
-        // before this point write only a `ready` row, after it only a
-        // `running` one — each only while the row carries `task_stamp`.
-        if !JobStepRepo::claim_task_dispatch(pool, job_id, &step.step_name, stamp_cols(&task_stamp))
-            .await?
-        {
-            tracing::info!(
-                %job_id,
-                step = %step.step_name,
-                "task step was claimed, failed or stamped by another dispatcher; skipped"
-            );
-            continue;
-        }
-
-        // Persist rendered input to DB so the job detail API shows resolved values.
+        // What the parent step shows as its input (written by the claim).
         // When O == A the merged input (bucket C + D) is safe to show on the
         // caller's own step, as before. When O != A, bucket D can carry the
-        // owner's UNSHARED connections fully resolved (F2) — persist only the
+        // owner's UNSHARED connections fully resolved (F2) — show only the
         // caller-supplied bucket C on the parent step; the child job row still
         // gets the full merged `rendered_input` via create_job_for_task_inner below.
-        let persisted_input = if base_ws == workspace_name {
+        let display_input = if base_ws == workspace_name {
             rendered_input.clone()
         } else {
             caller_bucket.clone()
         };
-        if let Err(e) =
-            JobStepRepo::update_input(pool, job_id, &step.step_name, Some(persisted_input)).await
-        {
-            tracing::warn!("Failed to persist rendered input: {:#}", e);
-        }
-
-        // Transition parent job to running if still pending
-        JobRepo::mark_running_if_pending_server(pool, job_id).await?;
+        // The dispatch claim (task step retry spec § 4.2) runs in the child's
+        // creation transaction: one dispatcher moves the step `ready` →
+        // `running`, and only while it is at `observed_attempt`, due, carries
+        // the task stamp this pass resolved with (`None`: unstamped) and its
+        // job is live. A dispatcher that lost writes nothing and creates no
+        // child (`TaskClaimLost`). Failures before the claim write only a
+        // `ready` row, after it only a `running` one — each only while the
+        // row carries `task_stamp` and `observed_attempt`.
+        let claim = crate::job_creator::TaskClaim {
+            job_id,
+            step_name: step.step_name.clone(),
+            observed_attempt,
+            task_pin: task_stamp
+                .as_ref()
+                .map(|(w, pin)| (w.clone(), pin.git_ref.clone(), pin.commit.clone())),
+            display_input,
+        };
 
         let source_id = format!("{}/{}", job_id, step.step_name);
 
@@ -993,8 +979,9 @@ async fn handle_task_steps_pass(
             Some(job_id),
             Some(&step.step_name),
             revision.as_deref(),
-            CreationMode::Normal, // child task jobs never inherit re-run/restart lineage
-            None,                 // agents_config not available; orchestrator will dispatch
+            // Never re-run/restart lineage; the claim of the parent row.
+            CreationMode::TaskChild { claim: &claim },
+            None, // agents_config not available; orchestrator will dispatch
             defaults,
             child_git_ref.as_deref(),
             // A2 against the parent job (spec 2026-10-29 § 4.6).
@@ -1003,6 +990,10 @@ async fn handle_task_steps_pass(
         .await
         {
             Ok(created) => {
+                // Transition parent job to running if still pending: after the
+                // commit, since an `UPDATE` of the job row after the claim's
+                // `FOR SHARE` could deadlock two dispatchers of one parent.
+                JobRepo::mark_running_if_pending_server(pool, job_id).await?;
                 if resolved.workspace == job.workspace {
                     tracing::info!(
                         "Created child job {} for task step '{}' -> task '{}'",
@@ -1020,7 +1011,25 @@ async fn handle_task_steps_pass(
                     );
                 }
             }
+            Err(e)
+                if e.downcast_ref::<crate::job_creator::TaskClaimLost>()
+                    .is_some() =>
+            {
+                tracing::info!(
+                    %job_id,
+                    step = %step.step_name,
+                    attempt = observed_attempt,
+                    "task step was claimed, failed, stamped, moved to another attempt or \
+                     its job ended; skipped"
+                );
+            }
             Err(e) => {
+                // Before the commit the claim rolled back with the child: the
+                // row is still `ready`. Only the compensation of a failed
+                // initialisation errors after it (`ChildCommitted`).
+                let committed = e
+                    .downcast_ref::<crate::job_creator::ChildCommitted>()
+                    .is_some();
                 let err = format!(
                     "Failed to create child job for task '{}': {:#}",
                     task_ref, e
@@ -1051,9 +1060,13 @@ async fn handle_task_steps_pass(
                     &scrub,
                     persist_override.as_deref(),
                     Some((
-                        StepStatus::Running,
+                        if committed {
+                            StepStatus::Running
+                        } else {
+                            StepStatus::Ready
+                        },
                         stamp_cols(&task_stamp),
-                        step.retry_attempt,
+                        observed_attempt,
                     )),
                 )
                 .await?;

@@ -24,6 +24,7 @@ pub mod redaction;
 pub mod refs;
 pub mod render_context;
 pub mod restart;
+pub mod retry_wake;
 pub mod runtime;
 pub mod scheduler;
 pub mod settlement;

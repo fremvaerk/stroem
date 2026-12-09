@@ -501,6 +501,24 @@ impl JobRepo {
         Ok(job_id)
     }
 
+    /// Stamp a `type: task` child with the attempt of the parent row it was
+    /// created for (task step retry spec § 4.1). Called in the child's
+    /// creation transaction right after its `INSERT`, so the row is never
+    /// visible without its stamp.
+    pub async fn set_parent_step_attempt_tx(
+        conn: &mut sqlx::PgConnection,
+        job_id: Uuid,
+        attempt: i32,
+    ) -> Result<()> {
+        sqlx::query("UPDATE job SET parent_step_attempt = $2 WHERE job_id = $1")
+            .bind(job_id)
+            .bind(attempt)
+            .execute(&mut *conn)
+            .await
+            .context("stamp the child's parent step attempt")?;
+        Ok(())
+    }
+
     /// Create a bare "skipped" job record with no steps.
     ///
     /// Used when a `concurrency: skip` trigger fires but an active job already

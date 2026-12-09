@@ -68,7 +68,55 @@ pub enum CreationMode<'a> {
         root_job_id: Uuid,
         retry_attempt: i32,
     },
+    /// A `type: task` step's child (task step retry spec § 4.2): input is
+    /// handled exactly like `Normal`. The creation transaction first claims
+    /// the parent row ([`TaskClaim`]), then inserts the child stamped with
+    /// the claimed attempt. A lost claim is [`TaskClaimLost`]: nothing written.
+    TaskChild { claim: &'a TaskClaim },
 }
+
+/// The parent row a `type: task` child is created for, as the dispatcher
+/// observed it (task step retry spec § 4.2). The claim moves the row
+/// `ready` → `running` only while it still has this attempt, this task
+/// stamp and is due, and while the parent job is live.
+#[derive(Debug, Clone)]
+pub struct TaskClaim {
+    pub job_id: Uuid,
+    pub step_name: String,
+    pub observed_attempt: i32,
+    /// `(task_workspace, task_ref, task_revision)`, `None` when unstamped.
+    pub task_pin: Option<(String, String, String)>,
+    /// What the parent step shows as its input (bucket C when the action
+    /// owner differs from the caller), written by the claim.
+    pub display_input: serde_json::Value,
+}
+
+/// The [`TaskClaim`] was lost: another dispatcher claimed or failed the row,
+/// it moved to another attempt or is not due, or the parent job is no longer
+/// `pending`/`running`. Nothing was written; classify by `downcast_ref`.
+#[derive(Debug)]
+pub(crate) struct TaskClaimLost;
+
+impl std::fmt::Display for TaskClaimLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the task step's dispatch claim was lost")
+    }
+}
+
+impl std::error::Error for TaskClaimLost {}
+
+/// An error after the creation transaction committed (the compensation of a
+/// failed initialisation): the child exists, and a [`TaskClaim`] holds.
+#[derive(Debug)]
+pub(crate) struct ChildCommitted;
+
+impl std::fmt::Display for ChildCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "after the child job was committed")
+    }
+}
+
+impl std::error::Error for ChildCommitted {}
 
 /// Create a job and its steps for a task in a workspace, reporting
 /// `terminal_at_creation`.
@@ -522,7 +570,9 @@ pub(crate) fn create_job_for_task_inner<'a>(
             Option<Uuid>,
             Option<stroem_db::RestartLineage<'_>>,
         ) = match &mode {
-            CreationMode::Normal | CreationMode::Retry { .. } => (None, None),
+            CreationMode::Normal | CreationMode::Retry { .. } | CreationMode::TaskChild { .. } => {
+                (None, None)
+            }
             CreationMode::Hook { source_job_id } => (Some(*source_job_id), None),
             CreationMode::Rerun {
                 source_job_id,
@@ -700,6 +750,30 @@ pub(crate) fn create_job_for_task_inner<'a>(
         // Create job and steps atomically in a transaction
         let mut tx = pool.begin().await.context("Failed to begin transaction")?;
 
+        // Task step retry spec § 4.2: the parent row's claim comes first (lock
+        // order parent job, parent step, child job), in this transaction, so
+        // a stop can never leave the row `running` without a child, or a
+        // child whose row was not claimed.
+        if let CreationMode::TaskChild { claim } = &mode {
+            let pin = claim
+                .task_pin
+                .as_ref()
+                .map(|(w, r, c)| (w.as_str(), r.as_str(), c.as_str()));
+            if !JobStepRepo::claim_task_dispatch_tx(
+                &mut tx,
+                claim.job_id,
+                &claim.step_name,
+                pin,
+                claim.observed_attempt,
+                &claim.display_input,
+            )
+            .await?
+            {
+                tx.rollback().await.ok();
+                return Err(anyhow::Error::new(TaskClaimLost));
+            }
+        }
+
         let pin_cols = git_ref.map(|r| JobPinCols {
             git_ref: r.to_string(),
             task_folder: task.folder.clone(),
@@ -736,6 +810,9 @@ pub(crate) fn create_job_for_task_inner<'a>(
         )
         .await
         .context("Failed to create job")?;
+        if let CreationMode::TaskChild { claim } = &mode {
+            JobRepo::set_parent_step_attempt_tx(&mut tx, job_id, claim.observed_attempt).await?;
+        }
 
         // In the creation transaction: a refused value rolls the job back.
         if !file_values.is_empty() {
@@ -830,30 +907,42 @@ pub(crate) fn create_job_for_task_inner<'a>(
             Err(e) => {
                 let msg = format!("[creation] initialisation failed: {:#}", e);
                 tracing::error!(job_id = %job_id, "{}", msg);
-                // One transaction: a half-applied compensation would leave
-                // failed steps under a non-terminal job with no live step to
-                // trigger another sweep.
-                let mut tx = pool
-                    .begin()
+                compensate_failed_init(pool, job_id, &msg)
                     .await
-                    .context("begin compensation transaction after initialisation error")?;
-                // Job row before steps: the lock order of `release_claim`
-                // (job → step), so the two never deadlock (40P01).
-                JobRepo::mark_failed_tx(&mut *tx, job_id)
-                    .await
-                    .context("mark job failed after initialisation error")?;
-                JobStepRepo::fail_non_terminal_steps_tx(&mut *tx, job_id, &msg)
-                    .await
-                    .context("fail steps after initialisation error")?;
-                tx.commit()
-                    .await
-                    .context("commit compensation after initialisation error")?;
+                    .context(ChildCommitted)?;
                 return Ok(CreatedJob::new(job_id, true));
             }
         };
 
         Ok(CreatedJob::new(job_id, settled.is_some()))
     })
+}
+
+/// Fail a committed job whose initialisation errored (spec §6.2 / P8). One
+/// transaction: a half-applied compensation would leave failed steps under a
+/// non-terminal job with no live step to trigger another sweep. The steps
+/// are failed only if the job was still live: a job that a user cancelled
+/// during its initialisation stays `cancelled` (task step retry spec § 4.2,
+/// D1: its step is not retried).
+async fn compensate_failed_init(pool: &PgPool, job_id: Uuid, msg: &str) -> Result<()> {
+    let mut tx = pool
+        .begin()
+        .await
+        .context("begin compensation transaction after initialisation error")?;
+    // Job row before steps: the lock order of `release_claim` (job → step), so
+    // the two never deadlock (40P01).
+    let applied = JobRepo::mark_failed_tx(&mut *tx, job_id)
+        .await
+        .context("mark job failed after initialisation error")?;
+    if applied {
+        JobStepRepo::fail_non_terminal_steps_tx(&mut *tx, job_id, msg)
+            .await
+            .context("fail steps after initialisation error")?;
+    }
+    tx.commit()
+        .await
+        .context("commit compensation after initialisation error")?;
+    Ok(())
 }
 
 /// The task pin a `type: task` step carries (spec § 6 `task_*` columns): the

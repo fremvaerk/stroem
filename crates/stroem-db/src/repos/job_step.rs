@@ -858,6 +858,17 @@ impl JobStepRepo {
         Ok(r.rows_affected() == 1)
     }
 
+    /// The database clock (`clock_timestamp()`): the task dispatch pass reads
+    /// it once and compares a row's `retry_at` against it (task step retry
+    /// spec § 4.2), on the clock that `fail_or_retry` and the claim use.
+    pub async fn db_clock(pool: &PgPool) -> Result<DateTime<Utc>> {
+        let (now,): (DateTime<Utc>,) = sqlx::query_as("SELECT clock_timestamp()")
+            .fetch_one(pool)
+            .await
+            .context("read the database clock")?;
+        Ok(now)
+    }
+
     /// The dispatch claim of a `type: task` step inside the child's creation
     /// transaction (spec 2026-12-09 § 4.2), before the child's `INSERT`:
     ///

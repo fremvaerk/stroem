@@ -54,6 +54,9 @@ actions:
   run-retrying-child:
     type: task
     task: retrying-child
+  run-bad-default-child:
+    type: task
+    task: bad-default-child
 
 tasks:
   child:
@@ -132,6 +135,55 @@ tasks:
         sequential: true
         timeout: 1m
 
+  # Task step retry (switch on): a task step with a step-level retry.
+  retry-plain:
+    flow:
+      run:
+        action: run-child
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # The step input fails to render at dispatch.
+  render-fail:
+    flow:
+      run:
+        action: run-child
+        input:
+          x: "{{ input.nope.deep }}"
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # A literal whose rendered value looks like a template.
+  raw-literal:
+    flow:
+      run:
+        action: run-child
+        input:
+          x: "{% raw %}{{ not_rendered }}{% endraw %}"
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # The child task's own input default fails to render at creation.
+  creation-error:
+    flow:
+      run:
+        action: run-bad-default-child
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  bad-default-child:
+    input:
+      x:
+        type: string
+        default: "{{ secret.missing.deep }}"
+    flow:
+      work:
+        action: work
+
   # A for_each over a `type: task` action, with retry and timeout.
   task-loop-timeout:
     flow:
@@ -152,6 +204,11 @@ struct App {
 }
 
 async fn app() -> Result<App> {
+    app_with(false).await
+}
+
+/// The test app with the `task_step_retry` switch set.
+async fn app_with(task_step_retry: bool) -> Result<App> {
     let test_db = stroem_test_support::test_db().await;
     let pool = test_db.pool.clone();
     let tmp = TempDir::new()?;
@@ -197,7 +254,7 @@ async fn app() -> Result<App> {
         default_job_timeout: None,
         workspace_reload: Default::default(),
         leader: Default::default(),
-        task_step_retry: false,
+        task_step_retry,
         pin_store: None,
     };
     let ws: WorkspaceConfig = serde_yaml::from_str(WORKSPACE)?;
@@ -807,5 +864,223 @@ async fn late_claim_after_terminal_handling_leaves_the_log_alone() -> Result<()>
     assert_eq!(step(&app.pool, job_id, "work").await?.status, "cancelled");
     let log = job_log_text(&app.pool, &app.state, job_id).await;
     assert!(!log.contains("[claim]"), "{log}");
+    Ok(())
+}
+
+// ── Task step retry (spec 2026-12-09): dispatch ───────────────────────────
+
+/// Put the step back to `ready` at `attempt`, due `due_in_secs` from now (a
+/// negative value is in the past): the state `fail_or_retry_task` leaves
+/// behind when it schedules a retry.
+async fn schedule_retry(
+    pool: &PgPool,
+    job_id: Uuid,
+    name: &str,
+    attempt: i32,
+    due_in_secs: i64,
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE job_step SET status = 'ready', started_at = NULL, retry_attempt = $3, \
+         retry_at = clock_timestamp() + make_interval(secs => $4::double precision) \
+         WHERE job_id = $1 AND step_name = $2",
+    )
+    .bind(job_id)
+    .bind(name)
+    .bind(attempt)
+    .bind(due_in_secs as f64)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// `advance` inside the retry loop's scope (`retry_wake`).
+async fn advance_in_retry_scope(app: &App, job_id: Uuid) -> Result<()> {
+    let hb = std::sync::Arc::new(stroem_server::state::Heartbeat::default());
+    stroem_server::retry_wake::scope(hb, app.state.settlement().advance(job_id)).await
+}
+
+/// T20: a dispatch failure (render error) fails the step; it is not retried.
+#[tokio::test]
+async fn dispatch_render_failure_fails_the_step_without_retry() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "render-fail").await?;
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!(run.status, "failed", "{:?}", run.error_message);
+    assert_eq!(run.retry_attempt, 0);
+    assert!(children(&app.pool, parent).await?.is_empty());
+    Ok(())
+}
+
+/// T21: the parent is cancelled while a retry waits: the row is
+/// `cancelled`, not `failed`, and the retry loop creates no child.
+#[tokio::test]
+async fn parent_cancel_while_a_retry_waits_cancels_the_row() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    schedule_retry(&app.pool, parent, "run", 1, 3600).await?;
+    app.state.settlement().cancel(parent).await?;
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "cancelled");
+    // Even when due, a cancelled row gets no child.
+    sqlx::query("UPDATE job_step SET retry_at = NOW() - INTERVAL '1 hour' WHERE job_id = $1")
+        .bind(parent)
+        .execute(&app.pool)
+        .await?;
+    advance_in_retry_scope(&app, parent).await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "cancelled");
+    Ok(())
+}
+
+/// T21: a dispatcher that rendered before the parent's cancel committed
+/// claims nothing: the claim locks the parent and sees it terminal, so no
+/// child is created and the row is left to the cancellation.
+#[tokio::test]
+async fn dispatch_after_the_parent_turned_terminal_creates_no_child() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    // The cancel's job write committed; its step writes have not run yet.
+    sqlx::query("UPDATE job SET status = 'cancelled' WHERE job_id = $1")
+        .bind(parent)
+        .execute(&app.pool)
+        .await?;
+    let cfg = app
+        .state
+        .workspaces
+        .get_config("default")
+        .await
+        .expect("ws");
+    let task = cfg.tasks.get("retry-plain").expect("task").clone();
+    let hb = std::sync::Arc::new(stroem_server::state::Heartbeat::default());
+    stroem_server::retry_wake::scope(
+        hb,
+        stroem_server::settlement::dispatch::handle_task_steps(
+            &app.state.workspaces,
+            &app.pool,
+            &cfg,
+            "default",
+            parent,
+            &task,
+            app.state.job_defaults(),
+            &stroem_server::render_context::Snapshots::default(),
+        ),
+    )
+    .await?;
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        1,
+        "no second child"
+    );
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!(
+        run.status, "ready",
+        "nothing written: {:?}",
+        run.error_message
+    );
+    Ok(())
+}
+
+/// T22: a child creation error before the commit fails the row from
+/// `ready`: it never ran (no `started_at`), and no row is left `running`
+/// without a child.
+#[tokio::test]
+async fn child_creation_error_fails_the_row_from_ready() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "creation-error").await?;
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!(run.status, "failed");
+    assert!(run.started_at.is_none(), "the row was never claimed");
+    assert!(children(&app.pool, parent).await?.is_empty());
+    Ok(())
+}
+
+/// T23 (part): a retry renders the stored input template, never the
+/// display copy that the claim overwrote: a literal that renders to text
+/// that looks like a template gives the same input on attempt 2. Each child
+/// carries the attempt it was created for.
+#[tokio::test]
+async fn retry_renders_the_input_template_not_the_display_copy() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "raw-literal").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 1);
+    assert_eq!(
+        kids[0].input.as_ref().unwrap()["x"],
+        json!("{{ not_rendered }}")
+    );
+    assert_eq!(kids[0].parent_step_attempt, Some(0));
+    assert_eq!(
+        step(&app.pool, parent, "run").await?.input.unwrap()["x"],
+        json!("{{ not_rendered }}"),
+        "the display copy holds the rendered value"
+    );
+
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    advance_in_retry_scope(&app, parent).await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "attempt 1 dispatched");
+    assert_eq!(
+        kids[1].input.as_ref().unwrap()["x"],
+        json!("{{ not_rendered }}")
+    );
+    assert_eq!(kids[1].parent_step_attempt, Some(1));
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "running");
+    Ok(())
+}
+
+/// Spec § 4.6: only the retry loop creates retry children. An `advance`
+/// outside its scope leaves a due row at attempt 1 `ready`.
+#[tokio::test]
+async fn retry_row_is_dispatched_only_inside_the_retry_scope() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    schedule_retry(&app.pool, parent, "run", 1, -1).await?;
+    app.state.settlement().advance(parent).await?;
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        1,
+        "outside the scope"
+    );
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "ready");
+    advance_in_retry_scope(&app, parent).await?;
+    assert_eq!(
+        children(&app.pool, parent).await?.len(),
+        2,
+        "inside the scope"
+    );
+    Ok(())
+}
+
+/// Spec § 4.2 due rule: a row at attempt 1 whose `retry_at` is in the
+/// future is not dispatched, even inside the retry scope.
+#[tokio::test]
+async fn retry_row_not_yet_due_is_not_dispatched() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    schedule_retry(&app.pool, parent, "run", 1, 3600).await?;
+    advance_in_retry_scope(&app, parent).await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "ready");
+    Ok(())
+}
+
+/// Spec § 4.2: a `for_each` placeholder never gets a child, even when the
+/// timeout bug before Phase A left it `ready`.
+#[tokio::test]
+async fn ready_for_each_placeholder_gets_no_child() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "task-loop-timeout").await?;
+    sqlx::query("UPDATE job_step SET status = 'ready' WHERE job_id = $1 AND step_name = 'fan'")
+        .bind(parent)
+        .execute(&app.pool)
+        .await?;
+    app.state.settlement().advance(parent).await?;
+    let of_placeholder = children(&app.pool, parent)
+        .await?
+        .into_iter()
+        .filter(|c| c.parent_step_name.as_deref() == Some("fan"))
+        .count();
+    assert_eq!(of_placeholder, 0);
     Ok(())
 }
