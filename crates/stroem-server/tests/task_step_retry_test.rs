@@ -150,6 +150,12 @@ tasks:
       run:
         action: run-child
 
+  # A task step whose child suspends three approvals at its initialisation.
+  plain-gates:
+    flow:
+      run:
+        action: run-three-gates
+
   # Task-level retry on a top-level parent whose child fails.
   parent-task-retry:
     retry:
@@ -1423,23 +1429,26 @@ async fn a_cancel_that_commits_during_the_dispatch_wins_over_the_claim() -> Resu
     Ok(())
 }
 
-/// Record, at each INSERT of a child job, its parent's status and whether
-/// the parent has a start time (a trigger in the test database).
-async fn record_the_parent_at_each_child_insert(pool: &PgPool) -> Result<()> {
+/// Record, each time a step of a child job turns `suspended` (an approval
+/// that the child's initialisation suspends), the child's parent's status
+/// and whether the parent has a start time (a trigger in the test database).
+async fn record_the_parent_at_each_child_suspension(pool: &PgPool) -> Result<()> {
     sqlx::raw_sql(
         r#"
         CREATE TABLE parent_seen (parent_status TEXT, parent_started BOOLEAN);
         CREATE FUNCTION record_parent_seen() RETURNS trigger AS $$
         BEGIN
-          IF NEW.parent_job_id IS NOT NULL THEN
-            INSERT INTO parent_seen
-              SELECT status, started_at IS NOT NULL FROM job WHERE job_id = NEW.parent_job_id;
-          END IF;
+          INSERT INTO parent_seen
+            SELECT p.status, p.started_at IS NOT NULL
+            FROM job c JOIN job p ON p.job_id = c.parent_job_id
+            WHERE c.job_id = NEW.job_id;
           RETURN NEW;
         END
         $$ LANGUAGE plpgsql;
-        CREATE TRIGGER record_parent_seen AFTER INSERT ON job
-          FOR EACH ROW EXECUTE FUNCTION record_parent_seen();
+        CREATE TRIGGER record_parent_seen AFTER UPDATE OF status ON job_step
+          FOR EACH ROW
+          WHEN (NEW.status = 'suspended' AND OLD.status IS DISTINCT FROM 'suspended')
+          EXECUTE FUNCTION record_parent_seen();
         "#,
     )
     .execute(pool)
@@ -1447,33 +1456,128 @@ async fn record_the_parent_at_each_child_insert(pool: &PgPool) -> Result<()> {
     Ok(())
 }
 
-/// The parent job is `running`, with its start, before its task child
-/// exists (as before task step retry): a child that finishes during its own
-/// initialisation can settle the parent only from `running`.
-async fn the_parent_runs_before_its_task_child_exists(
+/// Task step retry spec § 4.2: the parent job is `running`, with its start,
+/// when its task child's initialisation begins (after the creation commit):
+/// a child that finishes during its own initialisation can settle the
+/// parent only from `running`. The child here suspends three approvals in
+/// its initialisation; each suspension records the parent.
+async fn the_parent_runs_before_its_task_child_initialises(
     task_step_retry: bool,
     task: &str,
 ) -> Result<()> {
     let app = app_with(task_step_retry).await?;
-    record_the_parent_at_each_child_insert(&app.pool).await?;
+    record_the_parent_at_each_child_suspension(&app.pool).await?;
     let parent = execute(&app, task).await?;
     assert_eq!(children(&app.pool, parent).await?.len(), 1);
     let seen: Vec<(String, bool)> =
         sqlx::query_as("SELECT parent_status, parent_started FROM parent_seen")
             .fetch_all(&app.pool)
             .await?;
-    assert_eq!(seen, vec![("running".to_string(), true)]);
+    assert_eq!(seen, vec![("running".to_string(), true); 3]);
     Ok(())
 }
 
 #[tokio::test]
-async fn the_parent_runs_before_its_task_child_exists_switch_off() -> Result<()> {
-    the_parent_runs_before_its_task_child_exists(false, "plain").await
+async fn the_parent_runs_before_its_task_child_initialises_switch_off() -> Result<()> {
+    the_parent_runs_before_its_task_child_initialises(false, "plain-gates").await
 }
 
 #[tokio::test]
-async fn the_parent_runs_before_its_task_child_exists_switch_on() -> Result<()> {
-    the_parent_runs_before_its_task_child_exists(true, "retry-plain").await
+async fn the_parent_runs_before_its_task_child_initialises_switch_on() -> Result<()> {
+    the_parent_runs_before_its_task_child_initialises(true, "retry-three-gates").await
+}
+
+/// Task step retry spec § 4.2: only a claim that wins starts the parent
+/// job. A pending parent whose only root is a `type: task` step; its
+/// dispatcher waits to claim the row while a cancel's step write holds it,
+/// and the cancel commits: the claim loses, no child exists, and the parent
+/// is still `pending`, without a start time.
+async fn a_lost_claim_does_not_start_the_parent(task_step_retry: bool, task: &str) -> Result<()> {
+    let app = app_with(task_step_retry).await?;
+    let parent = execute(&app, task).await?;
+    // Back to a `pending` parent whose root task row was never dispatched.
+    sqlx::query("DELETE FROM job WHERE parent_job_id = $1")
+        .bind(parent)
+        .execute(&app.pool)
+        .await?;
+    sqlx::query(
+        "UPDATE job_step SET status = 'ready', started_at = NULL \
+         WHERE job_id = $1 AND step_name = 'run'",
+    )
+    .bind(parent)
+    .execute(&app.pool)
+    .await?;
+    sqlx::query("UPDATE job SET status = 'pending', started_at = NULL WHERE job_id = $1")
+        .bind(parent)
+        .execute(&app.pool)
+        .await?;
+    let cfg = app
+        .state
+        .workspaces
+        .get_config("default")
+        .await
+        .expect("ws");
+    let task_def = cfg.tasks.get(task).expect("task").clone();
+
+    // The cancel's step write, in flight: it holds the row.
+    let mut cancel = app.pool.begin().await?;
+    sqlx::query("SELECT 1 FROM job_step WHERE job_id = $1 AND step_name = 'run' FOR UPDATE")
+        .bind(parent)
+        .execute(&mut *cancel)
+        .await?;
+
+    let done = std::sync::atomic::AtomicBool::new(false);
+    let dispatch = async {
+        let r = stroem_server::settlement::dispatch::handle_task_steps(
+            &app.state.workspaces,
+            &app.pool,
+            &cfg,
+            "default",
+            parent,
+            &task_def,
+            app.state.job_defaults(),
+            &stroem_server::render_context::Snapshots::default(),
+        )
+        .await;
+        done.store(true, std::sync::atomic::Ordering::SeqCst);
+        r
+    };
+    let commit_the_cancel = async {
+        wait_for_a_lock_waiter(&app.pool, &done).await?;
+        sqlx::query(
+            "UPDATE job_step SET status = 'cancelled' WHERE job_id = $1 AND step_name = 'run'",
+        )
+        .bind(parent)
+        .execute(&mut *cancel)
+        .await?;
+        cancel.commit().await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (dispatched, committed) = tokio::join!(dispatch, commit_the_cancel);
+    committed?;
+    dispatched?;
+
+    assert!(
+        children(&app.pool, parent).await?.is_empty(),
+        "the claim lost: no child"
+    );
+    let p = job(&app.pool, parent).await?;
+    assert_eq!(
+        (p.status.as_str(), p.started_at.is_none()),
+        ("pending", true),
+        "a lost claim does not start the parent"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn a_lost_claim_does_not_start_the_parent_switch_off() -> Result<()> {
+    a_lost_claim_does_not_start_the_parent(false, "plain").await
+}
+
+#[tokio::test]
+async fn a_lost_claim_does_not_start_the_parent_switch_on() -> Result<()> {
+    a_lost_claim_does_not_start_the_parent(true, "retry-plain").await
 }
 
 /// T22: a child creation error before the commit fails the row from

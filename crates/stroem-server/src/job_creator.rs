@@ -869,6 +869,25 @@ pub(crate) fn create_job_for_task_inner<'a>(
 
         tx.commit().await.context("Failed to commit job creation")?;
 
+        // Task step retry spec § 4.2: the parent job `pending` → `running`
+        // (with its start) AFTER the commit — an `UPDATE` of the job row
+        // after the claim's `FOR SHARE` in one transaction could deadlock two
+        // dispatchers of one parent — and BEFORE the child's initialisation,
+        // so a child that finishes during it settles a `running` parent, not
+        // a `pending` one without `started_at`. A lost claim returned above:
+        // it never starts the parent. An error here is logged, not returned:
+        // the child is committed and must still be initialised.
+        if let CreationMode::TaskChild { claim } = &mode {
+            if let Err(e) = JobRepo::mark_running_if_pending_server(pool, claim.job_id).await {
+                tracing::warn!(
+                    parent_job_id = %claim.job_id,
+                    child_job_id = %job_id,
+                    "failed to mark the parent job running: {:#}",
+                    e
+                );
+            }
+        }
+
         metrics::counter!(
             crate::metrics::STROEM_JOBS_CREATED_TOTAL,
             "source_type" => source_type.to_owned(),
