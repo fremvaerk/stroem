@@ -1312,6 +1312,59 @@ async fn dispatch_after_the_parent_turned_terminal_creates_no_child() -> Result<
     Ok(())
 }
 
+/// Record, at each INSERT of a child job, its parent's status and whether
+/// the parent has a start time (a trigger in the test database).
+async fn record_the_parent_at_each_child_insert(pool: &PgPool) -> Result<()> {
+    sqlx::raw_sql(
+        r#"
+        CREATE TABLE parent_seen (parent_status TEXT, parent_started BOOLEAN);
+        CREATE FUNCTION record_parent_seen() RETURNS trigger AS $$
+        BEGIN
+          IF NEW.parent_job_id IS NOT NULL THEN
+            INSERT INTO parent_seen
+              SELECT status, started_at IS NOT NULL FROM job WHERE job_id = NEW.parent_job_id;
+          END IF;
+          RETURN NEW;
+        END
+        $$ LANGUAGE plpgsql;
+        CREATE TRIGGER record_parent_seen AFTER INSERT ON job
+          FOR EACH ROW EXECUTE FUNCTION record_parent_seen();
+        "#,
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// The parent job is `running`, with its start, before its task child
+/// exists (as before task step retry): a child that finishes during its own
+/// initialisation can settle the parent only from `running`.
+async fn the_parent_runs_before_its_task_child_exists(
+    task_step_retry: bool,
+    task: &str,
+) -> Result<()> {
+    let app = app_with(task_step_retry).await?;
+    record_the_parent_at_each_child_insert(&app.pool).await?;
+    let parent = execute(&app, task).await?;
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
+    let seen: Vec<(String, bool)> =
+        sqlx::query_as("SELECT parent_status, parent_started FROM parent_seen")
+            .fetch_all(&app.pool)
+            .await?;
+    assert_eq!(seen, vec![("running".to_string(), true)]);
+    Ok(())
+}
+
+#[tokio::test]
+async fn the_parent_runs_before_its_task_child_exists_switch_off() -> Result<()> {
+    the_parent_runs_before_its_task_child_exists(false, "plain").await
+}
+
+#[tokio::test]
+async fn the_parent_runs_before_its_task_child_exists_switch_on() -> Result<()> {
+    the_parent_runs_before_its_task_child_exists(true, "retry-plain").await
+}
+
 /// T22: a child creation error before the commit fails the row from
 /// `ready`: it never ran (no `started_at`), and no row is left `running`
 /// without a child.

@@ -964,6 +964,18 @@ async fn handle_task_steps_pass(
             None => (workspaces.get_revision(&resolved.workspace), None),
         };
 
+        // The parent job `pending` → `running` (with its start) BEFORE the
+        // child exists, as before task step retry: a child that finishes
+        // during its own initialisation then settles a `running` parent, not
+        // a `pending` one with no `started_at`. Outside the creation
+        // transaction, because an `UPDATE` of the job row after the claim's
+        // `FOR SHARE` could deadlock two dispatchers of one parent (spec
+        // 2026-12-09 § 4.2). A claim this dispatcher then loses changes
+        // nothing here: `_if_pending` writes only a `pending` job, and a lost
+        // claim of a `pending` job means another dispatcher won (and starts
+        // it too), or the job ended, or the row was failed or stamped.
+        JobRepo::mark_running_if_pending_server(pool, job_id).await?;
+
         // Create child job with parent tracking, at the revision (and pin)
         // chosen in step 7.
         // agents_config is not available here (handle_task_steps only has pool),
@@ -993,10 +1005,6 @@ async fn handle_task_steps_pass(
         .await
         {
             Ok(created) => {
-                // Transition parent job to running if still pending: after the
-                // commit, since an `UPDATE` of the job row after the claim's
-                // `FOR SHARE` could deadlock two dispatchers of one parent.
-                JobRepo::mark_running_if_pending_server(pool, job_id).await?;
                 if resolved.workspace == job.workspace {
                     tracing::info!(
                         "Created child job {} for task step '{}' -> task '{}'",
