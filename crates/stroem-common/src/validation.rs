@@ -393,7 +393,7 @@ fn validate_workflow_config_inner(
                 )?;
                 // Warn if the referenced action type doesn't benefit from retry
                 if let Some(action_def) = config.actions.get(&step.action) {
-                    if matches!(action_def.action_type.as_str(), "approval" | "task") {
+                    if action_def.action_type == "approval" {
                         warnings.push(format!(
                             "Task '{}' step '{}' has retry on action type '{}' — retry is not meaningful for this type",
                             task_name, step_name, action_def.action_type
@@ -1900,17 +1900,7 @@ fn validate_task_action(action: &ActionDef, action_name: &str) -> Result<Vec<Str
         );
     }
 
-    // A warning, not an error: existing workspaces keep loading.
-    let mut warnings = Vec::new();
-    if action.retry.is_some() {
-        warnings.push(format!(
-            "Action '{}' is type 'task' and has retry — retry has no effect on a type: task step \
-             (put retry on the steps of the child task, or task-level retry on the top-level task)",
-            action_name
-        ));
-    }
-
-    Ok(warnings)
+    Ok(Vec::new())
 }
 
 fn validate_agent_action(action: &ActionDef, action_name: &str) -> Result<Vec<String>> {

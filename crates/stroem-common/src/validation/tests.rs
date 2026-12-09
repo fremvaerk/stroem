@@ -1400,10 +1400,11 @@ tasks:
     assert!(result.is_ok());
 }
 
-/// `retry:` has no effect on a `type: task` step: a warning (never an error,
-/// existing workspaces keep loading) for step-level and action-level retry.
+/// `retry:` on a `type: task` step or action works (task step retry spec
+/// 2026-12-09 § 4.10): no warning for step-level or action-level retry. A
+/// `type: approval` step with retry still warns.
 #[test]
-fn test_validate_task_retry_warns_on_step_and_action() {
+fn test_validate_task_retry_gives_no_warning() {
     let yaml = r#"
 actions:
   greet:
@@ -1417,6 +1418,9 @@ actions:
     task: cleanup
     retry:
       max_attempts: 3
+  gate:
+    type: approval
+    message: "ok?"
 
 tasks:
   cleanup:
@@ -1431,26 +1435,28 @@ tasks:
           max_attempts: 2
       action-retry:
         action: run-cleanup-retrying
+      approve:
+        action: gate
+        retry:
+          max_attempts: 2
 "#;
     let config: WorkspaceConfig = serde_yaml::from_str(yaml).unwrap();
     let warnings = validate_workflow_config(&config).unwrap();
     assert!(
-        warnings
-            .iter()
-            .any(|w| w.contains("step 'step-retry'") && w.contains("retry on action type 'task'")),
+        !warnings.iter().any(|w| w.contains("step 'step-retry'")),
         "step-level: {warnings:?}"
     );
     assert!(
-        warnings
+        !warnings
             .iter()
-            .any(|w| w.contains("Action 'run-cleanup-retrying'")
-                && w.contains("retry")
-                && w.contains("no effect")),
+            .any(|w| w.contains("Action 'run-cleanup-retrying'")),
         "action-level: {warnings:?}"
     );
     assert!(
-        !warnings.iter().any(|w| w.contains("Action 'run-cleanup' ")),
-        "no warning without retry: {warnings:?}"
+        warnings
+            .iter()
+            .any(|w| w.contains("step 'approve'") && w.contains("retry on action type 'approval'")),
+        "approval: {warnings:?}"
     );
 }
 
