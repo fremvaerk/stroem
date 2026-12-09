@@ -202,9 +202,9 @@ async fn sweep(state: &AppState) -> Result<()> {
         }
     }
 
-    // Phase 2.1: cancel the live child job of every `type: task` step that is
-    // no longer `running` (a timeout above, or an earlier one whose cleanup
-    // was lost).
+    // Phase 2.1: cancel every live stale `type: task` child — its step is no
+    // longer `running`, or it belongs to an earlier attempt (a timeout above
+    // failed or retried the step, or an earlier cleanup was lost).
     cancel_orphaned_task_children(state, StalledSweepBounds::default()).await;
 
     // Phase 2.5: Fail suspended approval steps that exceeded their timeout

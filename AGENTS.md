@@ -213,6 +213,7 @@ Know these rules before you open the topic file. The file in brackets (in `docs/
 - Hook lineage is `source_job_id`, never `parent_job_id`.
 - A `type: task` step's action defaults come from the persisted `action_spec.input`, never a live action lookup.
 - A `RetryConfig` stored in a `max_retries` column is `max_attempts - 1`. Attempt counters in messages count executions on both sides of the slash.
+- Only the retry loop (`retry_wake`) creates a `type: task` retry child: no timer, no recovery phase. A NEW per-row loop that `advance` runs (`settlement/`, `cascade.rs`, `job_creator.rs`) calls `retry_wake::beat()` once per row. A `type: task` child's result checks its attempt stamp (`parent_step_attempt`).
 - The Restart missing-input bail keeps the word "required" in its outermost text (`classify_execute_error` → 400).
 
 **File inputs** [`file-inputs.md`]

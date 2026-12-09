@@ -10,7 +10,8 @@ If a worker dies mid-step (crash, OOM, network partition), or a step sits in `re
 The recovery sweeper runs on a configurable interval (default: 60s) and performs these phases:
 
 1. **Stale worker detection**: Workers whose last heartbeat exceeds the timeout are marked `inactive`. Running steps assigned to inactive workers are failed.
-2. **Step timeout enforcement**: Running steps that have exceeded their configured `timeout` are failed. A `for_each` step's timeout applies to each instance, not to the whole loop. When a `type: task` step is no longer running (it timed out), the server cancels its child job. If a sweep stops before it starts that cancellation, a later sweep does it. A cancellation that the server started but did not finish (the server stopped) is not resumed: steps that a worker still runs end on their own. In a multi-replica deployment, upgrade every server replica before you rely on this: an older replica can still apply a late child result to a timed-out step.
+2. **Step timeout enforcement**: Running steps that have exceeded their configured `timeout` are failed, or retried when the step has retries left. A `type: task` step retries on a timeout only when [task step retry](#task-step-retry) is on and its current child job still runs. A `for_each` step's timeout applies to each instance, not to the whole loop.
+   - **Phase 2.1, stale child jobs**: the server cancels each live child job that can no longer settle its step: the child of a `type: task` step that is no longer running (it timed out or failed), and the child of an earlier attempt of a step that was retried. The result of such a child changes nothing on the parent. One sweep does at most 50 jobs and starts no new work after 60 s; the rest waits for a later sweep, and a sweep that stops before it starts a cancellation leaves it to a later sweep. A cancellation that the server started but did not finish (the server stopped) is not resumed: steps that a worker still runs end on their own. In a multi-replica deployment, upgrade every server replica before you rely on this: an older replica can still apply a late child result to a timed-out step.
 3. **Job timeout enforcement**: Running jobs that have exceeded their configured `timeout` are cancelled.
 4. **Unmatched step detection**: Steps stuck in `ready` state beyond `unmatched_step_timeout_secs` are checked against active workers. If no active worker has the required capability *and* tags to claim the step, it is failed with a clear error message.
 5. **Stalled pinned jobs**: A running job on a [git ref](/guides/git-refs/) with no step `ready`, claimed, `running` or `suspended` is moved forward again. This picks up a job that could not continue because its commit was briefly unavailable (for example, a step finished on a replica that had not loaded the commit, during a git outage). If the commit can never load again, the job is failed. A job log line is written on every attempt while the commit stays unavailable.
@@ -20,6 +21,51 @@ observed (the same worker and start time). A step that finished, or that was
 released and claimed again in the meantime, is left alone.
 
 After each failure, the orchestrator cascades: dependent steps are skipped, the job is marked failed, and parent jobs are notified.
+
+## Task step retry
+
+A `type: task` step with `retry:` re-runs with a new child job when its child job fails, or when its step timeout expires while its child job still runs (see [Retry + task actions](/guides/retry/#retry--task-actions)). The server setting `task_step_retry` turns this on; it is `false` by default.
+
+### The retry loop
+
+A separate background loop, the **task step retry loop** (`retry_wake`), starts the next attempt. It runs on the leader replica only, every `recovery.sweep_interval_secs`. Each pass lists the jobs that have a `type: task` step whose retry delay has passed, and moves each job forward, which creates the next child job. One pass does at most 50 jobs; the next pass continues after the last job it did, so a job that cannot start its retry (for example, its commit is briefly unavailable) does not block the others. The recovery sweeper never starts a retry of a `type: task` step.
+
+A retry therefore starts up to one sweep interval after its `delay` has passed, and later when more than 50 jobs have a retry due at the same time.
+
+The loop runs whatever the setting is: a step created while the setting was on keeps its retries after it is turned off. It has its own row, `retry_wake`, in [`/healthz/detail`](/operations/high-availability/#health-endpoints), in `stroem_background_task_alive` and in `stroem_background_task_last_tick_age_seconds`. It is stalled (`/livez` fails) on the same threshold as the recovery sweeper: 30 minutes or 5× `sweep_interval_secs`, whichever is longer. While it moves a job forward, it records progress for each step, child job and approval it creates, so a large batch is not a stall.
+
+### Turn it on
+
+1. Upgrade every server replica to a release that has `task_step_retry`. Workers need no change.
+2. Make sure that no live step was left in a retry state by an older release (one that still reset a timed-out `type: task` step for a retry). This query must return no row; if it does, let those jobs finish or cancel them:
+
+   ```sql
+   SELECT s.job_id, s.step_name FROM job_step s JOIN job j USING (job_id)
+   WHERE s.retry_attempt > 0
+     AND (s.action_type IN ('task', 'deferred') OR s.for_each_expr IS NOT NULL)
+     AND s.status IN ('ready', 'running')
+     AND j.status IN ('pending', 'running');
+   ```
+
+   Run it when no older replica runs any more. After the upgrade, the leader also logs a warning, `legacy task step row`, for each such step at its first retry loop pass. Steps of this release that wait for a retry match the query too, but they are not logged.
+3. Set `task_step_retry: true` in `server-config.yaml` (or `STROEM__TASK_STEP_RETRY=true`) on every replica, and restart them.
+
+Turn the setting on only after the upgrade. An older replica that still runs can start a waiting retry before its delay, and it can apply the result of an earlier child job to a later attempt.
+
+### Roll back
+
+1. Set `task_step_retry: false` on every replica.
+2. Wait until no running job has a step that was created while the setting was on, or cancel those jobs. This query must return no row:
+
+   ```sql
+   SELECT DISTINCT s.job_id FROM job_step s JOIN job j USING (job_id)
+   WHERE s.input_template IS NOT NULL
+     AND j.status IN ('pending', 'running');
+   ```
+
+3. Only then downgrade the server. An older release has no retry loop: a step that waits for its next attempt in a job with no other live step would stay `ready`.
+
+The release adds migration `056`, which only adds two nullable columns (no table scan, no manual step). As with every migration, a server binary older than the migration refuses to start against the migrated database. To downgrade, stop every new replica, run `DELETE FROM _sqlx_migrations WHERE version = 56`, then start the old release; the columns can stay. A later upgrade applies `056` again without error.
 
 ## Configuration
 
