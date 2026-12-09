@@ -1900,7 +1900,17 @@ fn validate_task_action(action: &ActionDef, action_name: &str) -> Result<Vec<Str
         );
     }
 
-    Ok(vec![])
+    // A warning, not an error: existing workspaces keep loading.
+    let mut warnings = Vec::new();
+    if action.retry.is_some() {
+        warnings.push(format!(
+            "Action '{}' is type 'task' and has retry — retry has no effect on a type: task step \
+             (put retry on the steps of the child task, or task-level retry on the top-level task)",
+            action_name
+        ));
+    }
+
+    Ok(warnings)
 }
 
 fn validate_agent_action(action: &ActionDef, action_name: &str) -> Result<Vec<String>> {

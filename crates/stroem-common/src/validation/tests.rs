@@ -1400,6 +1400,57 @@ tasks:
     assert!(result.is_ok());
 }
 
+/// `retry:` has no effect on a `type: task` step: a warning (never an error,
+/// existing workspaces keep loading) for step-level and action-level retry.
+#[test]
+fn test_validate_task_retry_warns_on_step_and_action() {
+    let yaml = r#"
+actions:
+  greet:
+    type: script
+    script: "echo hello"
+  run-cleanup:
+    type: task
+    task: cleanup
+  run-cleanup-retrying:
+    type: task
+    task: cleanup
+    retry:
+      max_attempts: 3
+
+tasks:
+  cleanup:
+    flow:
+      step1:
+        action: greet
+  deploy:
+    flow:
+      step-retry:
+        action: run-cleanup
+        retry:
+          max_attempts: 2
+      action-retry:
+        action: run-cleanup-retrying
+"#;
+    let config: WorkspaceConfig = serde_yaml::from_str(yaml).unwrap();
+    let warnings = validate_workflow_config(&config).unwrap();
+    assert!(
+        warnings.iter().any(|w| w.contains("step 'step-retry'")
+            && w.contains("retry on action type 'task'")),
+        "step-level: {warnings:?}"
+    );
+    assert!(
+        warnings.iter().any(|w| w.contains("Action 'run-cleanup-retrying'")
+            && w.contains("retry")
+            && w.contains("no effect")),
+        "action-level: {warnings:?}"
+    );
+    assert!(
+        !warnings.iter().any(|w| w.contains("Action 'run-cleanup' ")),
+        "no warning without retry: {warnings:?}"
+    );
+}
+
 #[test]
 fn test_validate_task_action_missing_task_field() {
     let yaml = r#"
