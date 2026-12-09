@@ -14,7 +14,7 @@ Strøm has two retry layers:
 
 Both can use **fixed** or **exponential** backoff, with optional **jitter** to prevent thundering herd.
 
-Step-level retry has no effect on a `type: task` step. See [Retry + task actions](#retry--task-actions).
+Step-level retry on a `type: task` step re-runs the step with a new child job. The server switch `task_step_retry` must be on. See [Retry + task actions](#retry--task-actions).
 
 ## Step-Level Retry
 
@@ -330,15 +330,60 @@ On success (before exhausting retries), `on_success` hooks fire normally.
 
 ### Retry + cancellation
 
-When a job is cancelled, its steps are not retried, whatever retry budget they have left. A step that a worker runs is stopped and ends `failed` (or `completed`, if it finished before the worker saw the cancellation). A running `type: task` step, and the row of a running `for_each` step, end `cancelled`. This also applies to a child job that the server cancels when its parent `type: task` step times out.
+When a job is cancelled, its steps are not retried, whatever retry budget they have left. A step that a worker runs is stopped and ends `failed` (or `completed`, if it finished before the worker saw the cancellation). A running `type: task` step, a `type: task` step that waits for its next attempt, and the row of a running `for_each` step, end `cancelled`. This also applies to a child job that the server cancels when its parent `type: task` step times out or retries.
 
 ### Retry + task actions
 
-`retry:` has **no effect** on a step whose action is `type: task`, whether you set it on the step or on the `type: task` action. The step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. `stroem validate` gives a warning for `retry:` in both places. The warning uses the local definition of the action. For a step with `ref:` or for a library action, the action that runs can have another type: the server reads it when it creates the job (for a templated `ref:`, when the step becomes ready), and it ignores the retry budget only if that action is `type: task`.
+`retry:` on a step whose action is `type: task` (on the step, or on the `type: task` action) re-runs the step with a **new child job** for each attempt. The step's attempt counter and Retry History work as for any other step, and the step's child job links show "attempt N" when the step has more than one child.
 
-The task-level `retry:` of the child task also has no effect while that task runs as a child job: only a top-level job is retried.
+```yaml
+actions:
+  run-subtask:
+    type: task
+    task: subtask
 
-To retry the work that a `type: task` step does, use one of these:
+tasks:
+  parent:
+    flow:
+      spawn-child:
+        action: run-subtask
+        timeout: 30m            # per attempt
+        retry:
+          max_attempts: 3       # up to 3 child jobs
+          delay: "1m"
+```
+
+**The server switch.** Retry on a `type: task` step works only when the server setting [`task_step_retry`](/reference/server-config/#task-step-retry) is `true` (it is `false` by default). Turn it on only after every server replica runs a release that has it. Only a step created while the switch is on can retry: a job that was created before, or while the switch was off, behaves as described in [When the switch is off](#when-the-switch-is-off). Turning the switch off stops only new steps; a job that was created while it was on keeps its retries.
+
+**Which failures retry:**
+
+| What happens | Result |
+|---|---|
+| The child job of the current attempt ends `failed` | The step retries, while it has attempts left |
+| The step `timeout` expires while the current child job still runs | The step retries, while it has attempts left. The server cancels the earlier child job |
+| The child job ends `cancelled` (a user cancel of the child, or the child's own job `timeout:`) | The step ends `cancelled`, no retry |
+| The server cannot start the child job (an input render error, the nesting depth limit, a `ref:` that cannot load) | The step fails, no retry |
+| The parent job is cancelled | No retry (see [Retry + cancellation](#retry--cancellation)) |
+
+When the last attempt fails, `continue_on_failure` applies, as for any other step.
+
+**Each attempt is a whole job.** Each child job runs the full flow of the child task again, from the start. A failed child job fires its own task-level `on_error` hooks, once per failed attempt. The parent's hooks fire only when the parent job ends. The child task's own task-level `retry:` has no effect while it runs as a child job: only a top-level job is retried at task level.
+
+**Input of each attempt.** The server renders the step's `input` again for each attempt, from the step's input at job creation (a workspace edit after the job was created does not change it). The outputs of upstream steps and the job input are the same at each attempt; a secret, a connection or global state can have a new value. A `type: file` input can use any file attached to the parent job, and a template that selects between attached files is rendered again at each attempt. A pinned step (`ref:`) runs the same commit at every attempt.
+
+**Timing.** The server starts the next attempt from a background loop that runs every [`recovery.sweep_interval_secs`](/reference/server-config/) (60 s by default), on the leader replica. A retry therefore starts up to one sweep interval later than its `delay` says, and later when many retries are due at the same time (the loop starts at most 50 jobs in one pass).
+
+**Overlap after a timeout.** When the step timeout expires, the server cancels the earlier child job. Worker steps of that child stop at their worker's next cancellation check, so the next attempt can start before they have stopped. A longer `delay` makes this less likely. Make the work of the child task safe to run twice.
+
+**Limits.** For a `type: task` step, the server limits the retry budget to the validated range: at most 10 executions (`max_attempts: 10`), and `delay` at most 1 hour, also for an action-level `retry:` (which validation does not range-check). Every attempt is a job: a `for_each` over N `type: task` instances with `max_attempts: M` can create up to N × M child jobs. A job tree with more than 20 000 jobs has its content masked in the API and UI.
+
+`for_each` over a `type: task` action: each instance retries its own child; the other instances are not affected.
+
+A `type: task` action used directly as a hook (`on_error: - action: run-subtask`) creates a top-level job of the target task: the action's `retry:` does not apply, but the target task's own task-level `retry:` does.
+
+#### When the switch is off
+
+`retry:` on a `type: task` step has no effect. The step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. To retry the work, use one of these:
 
 - **Retry on the steps of the child task.** They retry in place, inside the child job.
 - **Task-level retry on the top-level task.** When the child job fails, the `type: task` step fails. If the parent job then fails too (for example, the step has no `continue_on_failure: true`), the parent's task-level retry creates a new job of the parent task, and that job runs the `type: task` step again with a new child job. Task-level retry fires only when the job itself ends `failed`.
@@ -350,7 +395,7 @@ tasks:
       max_attempts: 2           # retries the whole parent job, child included
     flow:
       spawn-child:
-        action: run-subtask     # a type: task action: retry here has no effect
+        action: run-subtask     # a type: task action
 
       next:
         action: next-step
@@ -364,7 +409,7 @@ tasks:
           max_attempts: 3       # retries this step inside the child job
 ```
 
-If `work` fails 3 times, `subtask` fails, so `spawn-child` and `parent` fail, and `parent`'s task-level retry creates a new `parent` job.
+If `work` fails 3 times, `subtask` fails, so `spawn-child` and `parent` fail, and `parent`'s task-level retry creates a new `parent` job. These two kinds of retry also work when the switch is on.
 
 ## Limits and Constraints
 
