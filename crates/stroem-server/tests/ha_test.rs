@@ -1005,10 +1005,16 @@ fn mark_all_tasks_alive(state: &stroem_server::state::AppState) {
         &bg.scheduler_alive,
         &bg.recovery_alive,
         &bg.event_source_alive,
+        &bg.retry_wake_alive,
     ] {
         flag.store(true, Ordering::Relaxed);
     }
-    for beat in [&bg.scheduler_beat, &bg.recovery_beat, &bg.event_source_beat] {
+    for beat in [
+        &bg.scheduler_beat,
+        &bg.recovery_beat,
+        &bg.event_source_beat,
+        &bg.retry_wake_beat,
+    ] {
         beat.beat();
     }
 }

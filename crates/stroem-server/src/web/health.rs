@@ -46,11 +46,11 @@ fn recovery_stall_secs(config: &ServerConfig) -> u64 {
     RECOVERY_STALL_FLOOR_SECS.max(config.recovery.sweep_interval_secs.saturating_mul(5))
 }
 
-fn background_report(state: &AppState) -> [TaskReport; 3] {
+fn background_report(state: &AppState) -> [TaskReport; 4] {
     background_report_of(&state.background_tasks, recovery_stall_secs(&state.config))
 }
 
-fn background_report_of(bg: &BackgroundTasks, recovery_stall: u64) -> [TaskReport; 3] {
+fn background_report_of(bg: &BackgroundTasks, recovery_stall: u64) -> [TaskReport; 4] {
     [
         (
             "scheduler",
@@ -69,6 +69,14 @@ fn background_report_of(bg: &BackgroundTasks, recovery_stall: u64) -> [TaskRepor
             &bg.event_source_alive,
             &bg.event_source_beat,
             EVENT_SOURCE_STALL_SECS,
+        ),
+        // One tick advances up to 50 jobs, each beating per unit of
+        // progress (task step retry spec § 4.6): recovery's threshold.
+        (
+            "retry_wake",
+            &bg.retry_wake_alive,
+            &bg.retry_wake_beat,
+            recovery_stall,
         ),
     ]
     .map(|(name, alive, beat, stall_after)| {
@@ -183,7 +191,8 @@ pub async fn healthz(State(state): State<Arc<AppState>>) -> impl IntoResponse {
 /// GET /healthz/detail — authenticated health check with full HA diagnostics.
 ///
 /// Requires a valid `Authorization: Bearer <worker_token>` header. Returns
-/// `status` and `checks` (db, leader, scheduler, recovery, event_source). Each
+/// `status` and `checks` (db, leader, scheduler, recovery, event_source,
+/// retry_wake). Each
 /// task is `ok`, `stalled`, or — when its guard is not held — `stopped` on the
 /// leader or when it ran before, and `follower` for a never-started task on a
 /// follower. The leader flag and per-task strings are
@@ -309,6 +318,48 @@ mod tests {
             unfit_loop(&tasks, 1800),
             Some(UnfitLoop {
                 name: "recovery",
+                fault: LoopFault::Stopped
+            })
+        );
+    }
+
+    /// The retry loop of `type: task` steps (task step retry spec § 4.6) is a
+    /// leader-gated loop like the others, with recovery's stall threshold.
+    #[test]
+    fn test_unfit_loop_names_the_retry_loop() {
+        let tasks = BackgroundTasks::new();
+        for flag in [
+            &tasks.scheduler_alive,
+            &tasks.recovery_alive,
+            &tasks.event_source_alive,
+            &tasks.retry_wake_alive,
+        ] {
+            flag.store(true, Ordering::Relaxed);
+        }
+        for beat in [
+            &tasks.scheduler_beat,
+            &tasks.recovery_beat,
+            &tasks.event_source_beat,
+            &tasks.retry_wake_beat,
+        ] {
+            beat.beat();
+        }
+        assert_eq!(unfit_loop(&tasks, 1800), None);
+        tasks.retry_wake_beat.backdate(Duration::from_secs(1801));
+        assert_eq!(unfit_loop(&tasks, 3600), None, "recovery's threshold");
+        assert_eq!(
+            unfit_loop(&tasks, 1800),
+            Some(UnfitLoop {
+                name: "retry_wake",
+                fault: LoopFault::Stalled
+            })
+        );
+        tasks.retry_wake_beat.beat();
+        tasks.retry_wake_alive.store(false, Ordering::Relaxed);
+        assert_eq!(
+            unfit_loop(&tasks, 1800),
+            Some(UnfitLoop {
+                name: "retry_wake",
                 fault: LoopFault::Stopped
             })
         );

@@ -2747,3 +2747,80 @@ async fn nothing_beats_outside_the_scope() -> Result<()> {
     assert!(app.state.background_tasks.retry_wake_beat.age().is_none());
     Ok(())
 }
+
+/// The retry loop runs on its own task: it dispatches a due retry, holds
+/// its alive flag and beats while it runs, and drops the flag on shutdown.
+/// A replica that is not the leader still beats (its loop comes round) but
+/// creates no child.
+#[tokio::test]
+async fn the_retry_loop_dispatches_on_the_leader_and_beats_on_a_standby() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    let first = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, first, "work").await?;
+    make_due(&app.pool, parent).await?;
+    let mut config = (*app.state.config).clone();
+    config.recovery.sweep_interval_secs = 1;
+
+    let mut standby = app.state.clone();
+    standby.config = Arc::new(config.clone());
+    standby.leader = stroem_server::leader::LeaderElection::never();
+    standby.background_tasks = stroem_server::state::BackgroundTasks::new();
+    let cancel = CancellationToken::new();
+    let handle = stroem_server::retry_wake::start(standby.clone(), cancel.clone());
+    tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+    assert!(standby
+        .background_tasks
+        .retry_wake_alive
+        .load(std::sync::atomic::Ordering::Relaxed));
+    let age = standby
+        .background_tasks
+        .retry_wake_beat
+        .age()
+        .expect("beat");
+    assert!(age < std::time::Duration::from_secs(2), "{age:?}");
+    assert_eq!(children(&app.pool, parent).await?.len(), 1, "a standby");
+    cancel.cancel();
+    handle.await?;
+    assert!(!standby
+        .background_tasks
+        .retry_wake_alive
+        .load(std::sync::atomic::Ordering::Relaxed));
+
+    let mut leader = app.state.clone();
+    leader.config = Arc::new(config);
+    leader.background_tasks = stroem_server::state::BackgroundTasks::new();
+    let cancel = CancellationToken::new();
+    let handle = stroem_server::retry_wake::start(leader.clone(), cancel.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while children(&app.pool, parent).await?.len() < 2 {
+        assert!(std::time::Instant::now() < deadline, "no retry child");
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    cancel.cancel();
+    handle.await?;
+    Ok(())
+}
+
+/// T27 (leader warning): the retry loop warns about a legacy row (attempt
+/// > 0, no input template) but not about a row of this release in retry
+/// backoff.
+#[tokio::test]
+async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
+    let app = app_with(true).await?;
+    let ours = execute(&app, "retry-plain").await?;
+    let first = children(&app.pool, ours).await?[0].job_id;
+    fail_child(&app, first, "work").await?;
+    assert_eq!(step(&app.pool, ours, "run").await?.retry_attempt, 1);
+
+    let legacy = execute(&app, "retry-plain").await?;
+    schedule_retry(&app.pool, legacy, "run", 1, 3600).await?;
+    sqlx::query("UPDATE job_step SET input_template = NULL WHERE job_id = $1")
+        .bind(legacy)
+        .execute(&app.pool)
+        .await?;
+
+    let warned = stroem_server::retry_wake::warn_legacy_rows(&app.state).await?;
+    assert_eq!(warned, vec![(legacy, "run".to_string())]);
+    Ok(())
+}

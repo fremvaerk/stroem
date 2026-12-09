@@ -10,11 +10,14 @@
 
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Result;
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
-use crate::state::{AppState, Heartbeat};
+use crate::state::{AliveGuard, AppState, Heartbeat};
 
 tokio::task_local! {
     static RETRY_WAKE: Arc<Heartbeat>;
@@ -34,6 +37,65 @@ pub fn in_scope() -> bool {
 /// One unit of progress inside the scope; a no-op outside it.
 pub fn beat() {
     let _ = RETRY_WAKE.try_with(|hb| hb.beat());
+}
+
+/// Spawn the retry loop: every `recovery.sweep_interval_secs`, on the leader
+/// only, one [`tick`]. Like recovery it beats on every replica each time it
+/// comes round, so a standby is not a stalled loop (`/livez`).
+pub fn start(state: AppState, cancel: CancellationToken) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let _guard = AliveGuard::new(Arc::clone(&state.background_tasks.retry_wake_alive));
+        run_loop(state, cancel).await;
+    })
+}
+
+async fn run_loop(state: AppState, cancel: CancellationToken) {
+    let interval = Duration::from_secs(state.config.recovery.sweep_interval_secs);
+    tracing::info!("Task step retry loop started (interval={:?})", interval);
+    let mut cursor = None;
+    let mut legacy_checked = false;
+    loop {
+        state.background_tasks.retry_wake_beat.beat();
+        tokio::select! {
+            _ = tokio::time::sleep(interval) => {},
+            _ = cancel.cancelled() => {
+                tracing::info!("Task step retry loop shutting down");
+                return;
+            }
+        }
+        state.background_tasks.retry_wake_beat.beat();
+        // HA gate: only the leader creates retry children.
+        if !state.leader.is_leader() {
+            continue;
+        }
+        if !legacy_checked {
+            legacy_checked = true;
+            if let Err(e) = warn_legacy_rows(&state).await {
+                tracing::error!("Failed to list legacy task step rows: {:#}", e);
+            }
+        }
+        if let Err(e) = tick(&state, &mut cursor).await {
+            tracing::error!("Task step retry tick failed: {:#}", e);
+        }
+    }
+}
+
+/// Log a warning for every **legacy** row (task step retry spec § 5): a
+/// live row at `retry_attempt > 0` without an input template, which only a
+/// release older than Phase A could write. The rollout precondition says
+/// there is none; returns the rows it warned about.
+pub async fn warn_legacy_rows(state: &AppState) -> Result<Vec<(Uuid, String)>> {
+    let rows = stroem_db::JobRepo::list_legacy_task_rows(&state.pool).await?;
+    for (job_id, step_name) in &rows {
+        tracing::warn!(
+            %job_id,
+            step = %step_name,
+            "legacy task step row (retry_attempt > 0, no input template): \
+             the rollout precondition of task step retry is not met; its \
+             unstamped children are stale and the step fails at its own timeout"
+        );
+    }
+    Ok(rows)
 }
 
 /// One tick of the retry loop with the default bound
