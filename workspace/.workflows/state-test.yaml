@@ -11,9 +11,55 @@ actions:
       fi
       echo "TEMPLATE_GREETING: {{ state.greeting | default(value='(no greeting)') }}"
 
+  # STATE: / GLOBAL_STATE: lines printed well before the step ends: the worker
+  # pushes logs every second, and these lines must still reach the snapshot.
+  # Values reach the shell only through env, never as rendered script source.
+  # The literal "v:" prefix keeps a value from being a `ref+` secret reference,
+  # which the worker would resolve before the script runs.
+  emit-state-lines:
+    type: script
+    input:
+      token: { type: string, required: true }
+    env:
+      TOKEN: "v:{{ input.token }}"
+    script: |
+      #!/bin/bash
+      set -e
+      TOKEN="${TOKEN#v:}"
+      case "$TOKEN" in
+        ""|*[!A-Za-z0-9-]*) echo "token must match [A-Za-z0-9-]+" >&2; exit 1 ;;
+      esac
+      printf 'STATE: {"early_token": "%s"}\n' "$TOKEN"
+      printf 'GLOBAL_STATE: {"e2e_state_lines_token": "%s"}\n' "$TOKEN"
+      sleep 2
+      echo "EMIT_DONE"
+
+  read-state-lines:
+    type: script
+    env:
+      EARLY_STATE: "v:{% if state %}{{ state.early_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
+      EARLY_GLOBAL: "v:{% if global_state %}{{ global_state.e2e_state_lines_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
+    script: |
+      #!/bin/bash
+      printf 'EARLY_STATE=%s\n' "${EARLY_STATE#v:}"
+      printf 'EARLY_GLOBAL=%s\n' "${EARLY_GLOBAL#v:}"
+
 tasks:
   read-state:
     mode: distributed
     flow:
       read:
         action: read-state
+
+  state-lines:
+    mode: distributed
+    input:
+      token: { type: string, required: true }
+    flow:
+      emit:
+        action: emit-state-lines
+        input:
+          token: "{{ input.token }}"
+      read:
+        action: read-state-lines
+        depends_on: [emit]
