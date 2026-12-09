@@ -161,7 +161,7 @@ async fn fail_task_step(
     Ok(true)
 }
 
-/// A step's task stamp as `JobStepRepo::claim_task_dispatch` and
+/// A step's task stamp as `JobStepRepo::claim_task_dispatch_tx` and
 /// `fail_task_dispatch` compare it: `(task_workspace, task_ref,
 /// task_revision)`, `None` when unstamped.
 type TaskPinCols<'a> = Option<(&'a str, &'a str, &'a str)>;

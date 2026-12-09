@@ -441,6 +441,29 @@ async fn ready_task_step(pool: &PgPool, job_id: Uuid, name: &str) -> Result<()> 
     Ok(())
 }
 
+/// The task dispatch claim as dispatch runs it: in the child's creation
+/// transaction, at attempt 0 (`claim_task_dispatch_tx`). The child insert is
+/// not part of these tests; the transaction commits the claim alone.
+async fn claim(
+    pool: &PgPool,
+    job_id: Uuid,
+    step: &str,
+    task_pin: Option<(&str, &str, &str)>,
+) -> Result<bool> {
+    let mut tx = pool.begin().await?;
+    let won = JobStepRepo::claim_task_dispatch_tx(
+        &mut tx,
+        job_id,
+        step,
+        task_pin,
+        0,
+        &serde_json::json!({}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(won)
+}
+
 async fn step_status(pool: &PgPool, job_id: Uuid, name: &str) -> String {
     JobStepRepo::get_step(pool, job_id, name)
         .await
@@ -460,12 +483,9 @@ async fn claim_task_dispatch_has_one_winner_for_the_stamp_it_resolved_with() -> 
     ready_task_step(&pool, job_id, "pinned").await?;
 
     // Unstamped: the first claim wins, the second loses.
-    assert!(
-        !JobStepRepo::claim_task_dispatch(&pool, job_id, "plain", Some(("etl", "main", C1)))
-            .await?
-    );
-    assert!(JobStepRepo::claim_task_dispatch(&pool, job_id, "plain", None).await?);
-    assert!(!JobStepRepo::claim_task_dispatch(&pool, job_id, "plain", None).await?);
+    assert!(!claim(&pool, job_id, "plain", Some(("etl", "main", C1))).await?);
+    assert!(claim(&pool, job_id, "plain", None).await?);
+    assert!(!claim(&pool, job_id, "plain", None).await?);
     let row = JobStepRepo::get_step(&pool, job_id, "plain")
         .await?
         .unwrap();
@@ -477,18 +497,10 @@ async fn claim_task_dispatch_has_one_winner_for_the_stamp_it_resolved_with() -> 
     assert!(
         JobStepRepo::stamp_task_pin(&pool, job_id, "pinned", "etl", "release/2.3", C1, 0).await?
     );
-    assert!(!JobStepRepo::claim_task_dispatch(&pool, job_id, "pinned", None).await?);
+    assert!(!claim(&pool, job_id, "pinned", None).await?);
+    assert!(!claim(&pool, job_id, "pinned", Some(("etl", "release/2.3", C2))).await?);
     assert!(
-        !JobStepRepo::claim_task_dispatch(
-            &pool,
-            job_id,
-            "pinned",
-            Some(("etl", "release/2.3", C2))
-        )
-        .await?
-    );
-    assert!(
-        !JobStepRepo::claim_task_dispatch(
+        !claim(
             &pool,
             job_id,
             "pinned",
@@ -497,19 +509,8 @@ async fn claim_task_dispatch_has_one_winner_for_the_stamp_it_resolved_with() -> 
         .await?
     );
     assert_eq!(step_status(&pool, job_id, "pinned").await, "ready");
-    assert!(
-        JobStepRepo::claim_task_dispatch(&pool, job_id, "pinned", Some(("etl", "release/2.3", C1)))
-            .await?
-    );
-    assert!(
-        !JobStepRepo::claim_task_dispatch(
-            &pool,
-            job_id,
-            "pinned",
-            Some(("etl", "release/2.3", C1))
-        )
-        .await?
-    );
+    assert!(claim(&pool, job_id, "pinned", Some(("etl", "release/2.3", C1))).await?);
+    assert!(!claim(&pool, job_id, "pinned", Some(("etl", "release/2.3", C1))).await?);
     // A claimed step can no longer be stamped.
     assert!(!JobStepRepo::stamp_task_pin(&pool, job_id, "plain", "etl", "main", C2, 0).await?);
     Ok(())
@@ -525,7 +526,7 @@ async fn fail_task_dispatch_writes_only_the_row_the_dispatcher_resolved() -> Res
     let pool = setup_db().await;
     let job_id = create_job(&pool, "etl", "t").await;
     ready_task_step(&pool, job_id, "call").await?;
-    assert!(JobStepRepo::claim_task_dispatch(&pool, job_id, "call", None).await?);
+    assert!(claim(&pool, job_id, "call", None).await?);
     assert!(
         !JobStepRepo::fail_task_dispatch(
             &pool,
@@ -589,7 +590,7 @@ async fn fail_task_dispatch_writes_only_the_row_the_dispatcher_resolved() -> Res
         JobStepRepo::fail_task_dispatch(&pool, job_id, "early", "bad", StepStatus::Ready, None, 0)
             .await?
     );
-    assert!(!JobStepRepo::claim_task_dispatch(&pool, job_id, "early", None).await?);
+    assert!(!claim(&pool, job_id, "early", None).await?);
     assert_eq!(step_status(&pool, job_id, "early").await, "failed");
     Ok(())
 }
