@@ -9,8 +9,8 @@
 //! of its ticks.
 
 use crate::common::pinned::{
-    claim_once, execute_task, job_log_text, pinned_workspace_fixture, register_worker, worker_req,
-    PinnedFixture, PinnedFixtureOpts, ETL_MAIN, ETL_RELEASE, FIXTURE_WORKER_TOKEN,
+    api_req, claim_once, execute_task, job_log_text, pinned_workspace_fixture, register_worker,
+    worker_req, PinnedFixture, PinnedFixtureOpts, ETL_MAIN, ETL_RELEASE, FIXTURE_WORKER_TOKEN,
 };
 use anyhow::Result;
 use http::StatusCode;
@@ -1514,6 +1514,72 @@ async fn child_fails_once_then_the_retry_child_succeeds() -> Result<()> {
         log.contains("[retry] Step 'run' attempt 1/3 failed"),
         "{log}"
     );
+    Ok(())
+}
+
+/// The `child_jobs` of the step `name` in `GET /api/jobs/{job_id}`.
+async fn api_child_jobs(app: &App, job_id: Uuid, name: &str) -> Vec<Value> {
+    let (status, body) = api_req(
+        &app.router,
+        "GET",
+        &format!("/api/jobs/{job_id}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    body["steps"]
+        .as_array()
+        .expect("steps")
+        .iter()
+        .find(|s| s["step_name"] == name)
+        .expect("step in the detail")["child_jobs"]
+        .as_array()
+        .expect("child_jobs")
+        .clone()
+}
+
+/// T30: each `child_jobs[]` entry of the job detail carries `attempt`: the
+/// child's stamp, `null` for an unstamped child. It is an integer, never
+/// content (`child_jobs` holds identifiers only).
+#[tokio::test]
+async fn job_detail_child_jobs_carry_the_attempt() -> Result<()> {
+    let app = app_with(true).await?;
+    let parent = execute(&app, "retry-plain").await?;
+    let first = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, first, "work").await?;
+    wake_retries(&app, parent).await?;
+    let second = children(&app.pool, parent).await?[1].job_id;
+
+    let refs = api_child_jobs(&app, parent, "run").await;
+    let attempts: Vec<(String, Value)> = refs
+        .iter()
+        .map(|r| (r["id"].as_str().unwrap().to_string(), r["attempt"].clone()))
+        .collect();
+    // Newest first (`list_children`).
+    assert_eq!(
+        attempts,
+        vec![
+            (second.to_string(), json!(1)),
+            (first.to_string(), json!(0)),
+        ]
+    );
+
+    // An unstamped child (a release older than task step retry): `null`.
+    sqlx::query("UPDATE job SET parent_step_attempt = NULL WHERE job_id = $1")
+        .bind(first)
+        .execute(&app.pool)
+        .await?;
+    let refs = api_child_jobs(&app, parent, "run").await;
+    let old = refs
+        .iter()
+        .find(|r| r["id"] == json!(first.to_string()))
+        .expect("first child");
+    assert!(
+        old.as_object().unwrap().contains_key("attempt"),
+        "the key is present: {old}"
+    );
+    assert_eq!(old["attempt"], Value::Null);
     Ok(())
 }
 

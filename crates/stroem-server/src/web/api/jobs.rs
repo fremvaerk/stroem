@@ -488,6 +488,9 @@ pub(crate) async fn job_detail(
                             "created_at": c.created_at,
                             "ref": c.git_ref,
                             "revision": c.revision,
+                            // The step attempt that created the child
+                            // (task step retry); `null` when unstamped.
+                            "attempt": c.parent_step_attempt,
                         })
                     })
                     .collect();
