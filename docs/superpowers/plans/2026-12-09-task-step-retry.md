@@ -127,7 +127,7 @@
 
 **Files:**
 - Modify: `crates/stroem-server/src/web/api/jobs.rs` (`child_jobs[].attempt`, T30), `ui/src/…` child job link component + vitest (T33), `tests/e2e.sh` (T34: switch on, short `recovery.sweep_interval_secs`, marker-file child), docs per spec § 7, `CONTEXT.md`, `docs/internal/TODO.md`, `docs/internal/architecture/job-lifecycle.md`, `operations.md`, `docs/internal/stroem-v2-plan.md`, llms.txt regenerate.
-- [ ] Steps: T30 RED/GREEN → commit; T33 RED/GREEN (`bun run lint`, `bun run build`) → commit; e2e → commit; docs → commit.
+- [x] Steps: T30 RED/GREEN → commit; T33 RED/GREEN (`bun run lint`, `bun run build`) → commit; e2e → commit; docs → commit. Done 2026-12-09: f09913e4 (API `child_jobs[].attempt`), afa72a4d (UI label), bc08d65b + 15c73f22 (docs, CONTEXT.md, TODO.md, AGENTS.md tripwire), 39a85a44 (read-path audit key set), c088dc5f (e2e section 23, passed locally).
 
 ### Task 9: Gate
 
