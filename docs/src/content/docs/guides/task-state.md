@@ -54,7 +54,7 @@ echo "STATE: {\"expiry_date\": \"$DAYS\", \"checked_at\": \"$(date -u +%Y-%m-%dT
 echo "STATE: {\"domain\": \"example.com\"}"  # Multiple lines are merged
 ```
 
-Every `STATE:` line the step prints to stdout counts, early or late in the step; a `STATE:` line on stderr is ignored. Multiple `STATE:` lines in the same step are automatically merged by top-level key, in the order they were printed (last write wins for duplicate keys; a nested object is replaced, not merged):
+Every `STATE:` line the step prints to stdout counts, early or late in the step. A `STATE:` line on stderr is ignored, except on the Kubernetes runner, where the pod log merges stderr into stdout. Print each `STATE:` line as one complete line and flush it (for example `print(..., flush=True)` in Python): the Docker runner receives each write of the process as one log entry, so a `STATE:` line written together with other lines is not recognised. Multiple `STATE:` lines in the same step are automatically merged by top-level key, in the order they were printed (last write wins for duplicate keys; a nested object is replaced, not merged):
 
 ```bash
 echo "STATE: {\"cursor\": \"page-1\", \"total_pages\": 50}"
