@@ -1,6 +1,6 @@
 # Retry on `type: task` steps — Design
 
-Revision 10 (2026-12-09). Builds on Phase A (PR #26, branch
+Revision 11 (2026-12-09). Builds on Phase A (PR #26, branch
 `fix/task-step-retry-timeout`), which makes `retry:` have no effect on a
 `type: task` step on every path. This spec makes it work. Branch
 `feat/task-step-retry`, stacked on Phase A while #26 is open.
@@ -51,6 +51,9 @@ recovery leader) with the user's choice of 2026-12-09: recovery Phase 4.7
 and its deadline are replaced by a separate leader-gated retry loop, the
 only creator of retry children, so recovery never does retry work (§ 4.6).
 The user accepted every recommendation of § 3.
+Revision 11 answers the tenth: a task row's deadline applies only at
+`retry_attempt > 0`, so an attempt-0 row keeps today's behaviour (§ 4.2);
+the retry loop beats at every unit of progress, not only per child (§ 4.6).
 
 ## 1. Problem
 
@@ -196,20 +199,28 @@ names only the latest child.
 ### 4.2 Dispatch: one transaction for the claim and the child
 
 The pass reads the rows and the database time once. For each `ready` task
-row it skips a row with `retry_at` after that time and a `for_each`
+row it skips a row at `retry_attempt > 0` with `retry_at` after that time
+(the **due** rule; an attempt-0 row is always due, see below) and a `for_each`
 placeholder row (`for_each_expr IS NOT NULL`: cascade moves a placeholder from
 `pending` to `running` when it expands it, so only the timeout bug before
 Phase A could leave one `ready`; it must never get a child) and, outside the
 retry loop's scope, a row at `retry_attempt > 0` (§ 4.6). It keeps the
 `retry_attempt` it read (the **observed attempt**).
 
+The due rule ignores `retry_at` at attempt 0, as dispatch does today: there it
+comes only from `create_retry_job`'s task-level delay (§ 4.9), which a task
+row does not honour (§ 2, non-goals), and that update can reach a row that
+cascade promoted after the retry job's creation; a skipped attempt-0 row
+would wait for an event that may never come (the retry loop lists attempt
+> 0 only). Every SQL form of "due" below is
+`(retry_attempt = 0 OR retry_at IS NULL OR retry_at <= clock_timestamp())`.
+
 **Before the claim** (unchanged order: depth, pins, render), every write
 checks the observed attempt, that the row is due, and that the parent is
 live: `fail_task_dispatch` (`expected = Ready`) and `stamp_task_pin` run in
 a transaction that first locks the parent job `FOR SHARE` (not
 `pending`/`running` → nothing written), and their `UPDATE` adds
-`AND retry_attempt = $observed AND (retry_at IS NULL OR retry_at <=
-clock_timestamp())`. A dispatcher that stalled on a pin load while the row
+`AND retry_attempt = $observed AND <due>`. A dispatcher that stalled on a pin load while the row
 moved to a later attempt, got a later deadline (§ 4.9), or lost its parent
 to a cancel writes nothing.
 
@@ -221,8 +232,7 @@ child's `INSERT`:
    not `pending`/`running` → rollback, nothing written.
 2. `UPDATE job_step SET status = 'running', started_at = clock_timestamp(),
    input = $display WHERE job_id AND step_name AND status = 'ready' AND <task
-   stamp> AND retry_attempt = $observed AND (retry_at IS NULL OR retry_at <=
-   clock_timestamp())`; 0 rows → rollback, a typed "lost" result, nothing
+   stamp> AND retry_attempt = $observed AND <due>`; 0 rows → rollback, a typed "lost" result, nothing
    written.
 3. The child's `INSERT` with `parent_step_attempt = $observed`, then the
    rest of creation (steps, files, pins).
@@ -374,10 +384,14 @@ failure is only in `error_message`.
 - **Health** (AGENTS.md, Operations tripwire). An `AliveGuard`, a beat per
   tick and per job, and a row `retry_wake` in `health::background_report`
   with recovery's stall threshold (`max(1800 s, 5 × sweep_interval_secs)`).
-  Inside the scope, the task dispatch pass also beats once per child it
-  creates, at any depth (a retry child whose initialisation creates 10 000
-  grandchildren beats 10 000 times), so a long batch is progress, not a
-  stall. A single child creation is bounded by the pin load budget.
+  Inside the scope, code beats at every unit of progress, at any depth: the
+  task dispatch pass once per row it handles (a child created, or a failure
+  recorded), and the job creator once per flow step it prepares (pin
+  resolution, before the creation transaction). A retry child whose
+  initialisation creates 10 000 grandchildren, a batch of 10 000 render
+  failures, or one child with 200 cold pins is progress, not a stall. A
+  stall is one unit that takes longer than the threshold (one pin load, one
+  database call).
 - `RetryScheduled` for a `type: task` row does not advance the job (as for
   a worker row): the row waits for the retry loop.
 - Safe to repeat: `advance` is idempotent, and the claim lets one dispatcher
@@ -635,9 +649,14 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
     child); the retry loop then dispatches it. A due row of a nested job
     reached by propagation inside the retry-wake scope is dispatched.
 18b. Health: `background_report` has a `retry_wake` row; `unfit_loop` names
-    it when it is stalled or stopped after it started; inside the scope, a
-    retry child whose initialisation creates grandchildren beats once per
-    child created (the beat age stays low during a long initialisation).
+    it when it is stalled or stopped after it started. Inside the scope (beat
+    count, not wall time): a retry child whose initialisation creates
+    grandchildren beats once per child created; a batch whose rows all fail
+    to render beats once per row; a child with several statically pinned
+    steps beats once per step prepared. Outside the scope nothing beats.
+18c. Attempt 0 ignores `retry_at`: a task row of a task-level retry job that
+    cascade promoted after `create_retry_job` wrote its delay is dispatched
+    by the next `advance` (switch off and on), and the claim accepts it.
 19. The user cancels the current child and its worker holds the
     acknowledgement past the step timeout: the timeout fails the step
     ("Step timed out", no retry), no second child is created, and the child's
