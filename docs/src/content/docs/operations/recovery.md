@@ -10,7 +10,7 @@ If a worker dies mid-step (crash, OOM, network partition), or a step sits in `re
 The recovery sweeper runs on a configurable interval (default: 60s) and performs these phases:
 
 1. **Stale worker detection**: Workers whose last heartbeat exceeds the timeout are marked `inactive`. Running steps assigned to inactive workers are failed.
-2. **Step timeout enforcement**: Running steps that have exceeded their configured `timeout` are failed.
+2. **Step timeout enforcement**: Running steps that have exceeded their configured `timeout` are failed. For a `type: task` step, the server then cancels the step's child job.
 3. **Job timeout enforcement**: Running jobs that have exceeded their configured `timeout` are cancelled.
 4. **Unmatched step detection**: Steps stuck in `ready` state beyond `unmatched_step_timeout_secs` are checked against active workers. If no active worker has the required capability *and* tags to claim the step, it is failed with a clear error message.
 5. **Stalled pinned jobs**: A running job on a [git ref](/guides/git-refs/) with no step `ready`, claimed, `running` or `suspended` is moved forward again. This picks up a job that could not continue because its commit was briefly unavailable (for example, a step finished on a replica that had not loaded the commit, during a git outage). If the commit can never load again, the job is failed. A job log line is written on every attempt while the commit stays unavailable.

@@ -55,7 +55,7 @@ Actions are the smallest execution unit. Each action defines what runs on a work
 | `tags` | list | `[]` | Worker routing tags for step claiming |
 | `workdir` | string | — | Working directory override |
 | `resources` | object | — | CPU/memory requests (see [Resources](#resources)) |
-| `retry` | object | — | Default retry config. Step-level `retry` overrides action-level (see [Retry](#retry)) |
+| `retry` | object | — | Default retry config. Step-level `retry` overrides action-level (see [Retry](#retry)). No effect on `type: task` |
 
 ### `type: script`
 
@@ -377,7 +377,7 @@ Tasks compose actions into a DAG of steps.
 | `input` | map | `{}` | Input parameter schema (see [Input fields](#input-fields)) |
 | `flow` | map | **required** | Steps — map of step name to [flow step](#flow-steps) |
 | `timeout` | duration | — | Job-level timeout. Max `7d` (604800s). Cancels entire job when exceeded |
-| `retry` | object | — | Retry entire task on failure, creating a new job (see [Retry](#retry)) |
+| `retry` | object | — | Retry entire task on failure, creating a new job (see [Retry](#retry)). Top-level jobs only, not a child job of a `type: task` step |
 | `on_success` | list | `[]` | [Hooks](#hooks) to run when the job succeeds |
 | `on_error` | list | `[]` | [Hooks](#hooks) to run when the job fails |
 
@@ -423,7 +423,7 @@ Each entry in a task's `flow` map defines a step. Steps can reference a named ac
 | `when` | string | — | Tera condition. Falsy values: empty string, `"false"`, `"null"`, `"none"` (case-insensitive), `"[]"`, `"{}"` and any number equal to zero (`"0"`, `"0.0"`) |
 | `for_each` | string or list | — | Tera expression or literal JSON array. Creates one instance per item |
 | `sequential` | bool | `false` | Run `for_each` instances one at a time instead of in parallel |
-| `retry` | object | — | Retry configuration for this step (see [Retry](#retry)) |
+| `retry` | object | — | Retry configuration for this step (see [Retry](#retry)). No effect when the action is `type: task` |
 
 ### Inline actions
 
@@ -530,6 +530,8 @@ Enforced both server-side (recovery sweeper) and worker-side (process cancellati
 ## Retry
 
 Strøm supports two layers of retry: **step-level retry** (retries the step in-place with backoff) and **task-level retry** (retries the entire task by creating a new job).
+
+Step-level and action-level `retry` have no effect on a step whose action is `type: task`: the step fails when its child job fails or when its `timeout` expires (the server then cancels the child job), and validation gives a warning. A task's own `retry` applies only when it runs as a top-level job. See [Retry + task actions](/guides/retry/#retry--task-actions).
 
 ### Retry configuration fields
 
