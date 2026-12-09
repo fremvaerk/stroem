@@ -738,3 +738,218 @@ async fn t3_claim_started_at_is_after_a_held_parent_lock() -> Result<()> {
     assert!(started_at >= released_at, "{started_at} < {released_at}");
     Ok(())
 }
+
+// ─── T6: stale children for Phase 2.1 ─────────────────────────────────
+
+async fn orphan_ids(pool: &PgPool) -> Result<Vec<Uuid>> {
+    Ok(JobRepo::list_orphaned_task_children(pool, 500)
+        .await?
+        .into_iter()
+        .map(|o| o.child_job_id)
+        .collect())
+}
+
+#[tokio::test]
+async fn t6_stale_children_of_a_running_step_are_listed() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "a", true, Some(2)),
+            task_step(job, "b", true, Some(2)),
+            task_step(job, "c", true, Some(2)),
+        ],
+    )
+    .await?;
+    // a: attempt 1 runs; its attempt-0 child is stale, its attempt-1 child current.
+    set_running(&pool, job, "a", 1).await?;
+    let stale_stamped = make_child(&pool, job, "a", Some(0), "running").await?;
+    let current = make_child(&pool, job, "a", Some(1), "running").await?;
+    // b: attempt 1 runs; an unstamped child is attempt 0, so stale.
+    set_running(&pool, job, "b", 1).await?;
+    let stale_unstamped = make_child(&pool, job, "b", None, "running").await?;
+    // c: attempt 0 runs; its unstamped child is the current one.
+    set_running(&pool, job, "c", 0).await?;
+    let current_unstamped = make_child(&pool, job, "c", None, "running").await?;
+
+    let ids = orphan_ids(&pool).await?;
+    assert!(ids.contains(&stale_stamped));
+    assert!(ids.contains(&stale_unstamped));
+    assert!(!ids.contains(&current));
+    assert!(!ids.contains(&current_unstamped));
+    Ok(())
+}
+
+// ─── T7: the reconcile listing ────────────────────────────────────────
+
+async fn settled_ids(pool: &PgPool, root: Uuid) -> Result<Vec<Uuid>> {
+    Ok(
+        JobRepo::get_settled_descendants_with_running_parent_step(pool, root)
+            .await?
+            .into_iter()
+            .map(|j| j.job_id)
+            .collect(),
+    )
+}
+
+#[tokio::test]
+async fn t7_reconcile_lists_only_the_unhandled_current_child() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "a", true, Some(2)),
+            task_step(job, "b", false, None),
+            task_step(job, "c", true, Some(2)),
+        ],
+    )
+    .await?;
+    // a: attempt 1 runs; a stale completed and a stale cancelled child of
+    // attempt 0, and a completed current child.
+    set_running(&pool, job, "a", 1).await?;
+    let stale_done = make_child(&pool, job, "a", Some(0), "completed").await?;
+    let stale_cancelled = make_child(&pool, job, "a", Some(0), "cancelled").await?;
+    let current_done = make_child(&pool, job, "a", Some(1), "completed").await?;
+    // b: attempt 0 runs; an unstamped completed child is current.
+    set_running(&pool, job, "b", 0).await?;
+    let unstamped_done = make_child(&pool, job, "b", None, "failed").await?;
+    // c: attempt 0 runs; its current child is terminal but already handled.
+    set_running(&pool, job, "c", 0).await?;
+    let handled = make_child(&pool, job, "c", Some(0), "completed").await?;
+    sqlx::query("UPDATE job SET metrics_recorded_at = NOW() WHERE job_id = $1")
+        .bind(handled)
+        .execute(&pool)
+        .await?;
+
+    let ids = settled_ids(&pool, job).await?;
+    assert!(ids.contains(&current_done), "{ids:?}");
+    assert!(ids.contains(&unstamped_done), "{ids:?}");
+    assert!(!ids.contains(&stale_done));
+    assert!(!ids.contains(&stale_cancelled));
+    assert!(!ids.contains(&handled));
+    Ok(())
+}
+
+// ─── T8: the retry loop listing ───────────────────────────────────────
+
+#[tokio::test]
+async fn t8_due_retry_rows_are_listed_by_job() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let due = make_job(&pool).await?;
+    let due_null = make_job(&pool).await?;
+    let not_due = make_job(&pool).await?;
+    let attempt0 = make_job(&pool).await?;
+    let deferred = make_job(&pool).await?;
+    let placeholder = make_job(&pool).await?;
+    let terminal = make_job(&pool).await?;
+    for j in [
+        due,
+        due_null,
+        not_due,
+        attempt0,
+        deferred,
+        placeholder,
+        terminal,
+    ] {
+        JobStepRepo::create_steps(&pool, &[task_step(j, "run", true, Some(2))]).await?;
+    }
+    set_ready(&pool, due, "run", 1, Some(-1)).await?;
+    set_ready(&pool, due_null, "run", 1, None).await?;
+    set_ready(&pool, not_due, "run", 1, Some(600)).await?;
+    set_ready(&pool, attempt0, "run", 0, Some(-1)).await?;
+    set_ready(&pool, deferred, "run", 1, Some(-1)).await?;
+    sqlx::query("UPDATE job_step SET action_type = 'deferred' WHERE job_id = $1")
+        .bind(deferred)
+        .execute(&pool)
+        .await?;
+    set_ready(&pool, placeholder, "run", 1, Some(-1)).await?;
+    sqlx::query("UPDATE job_step SET for_each_expr = '{{ input.xs }}' WHERE job_id = $1")
+        .bind(placeholder)
+        .execute(&pool)
+        .await?;
+    set_ready(&pool, terminal, "run", 1, Some(-1)).await?;
+    set_job_status(&pool, terminal, "cancelled").await?;
+
+    let ids = JobRepo::list_due_retry_jobs(&pool, None, 50).await?;
+    let mut expected = vec![due, due_null];
+    expected.sort();
+    assert_eq!(ids, expected);
+
+    // The cursor: a page of one, then the next one, then nothing.
+    let first = JobRepo::list_due_retry_jobs(&pool, None, 1).await?;
+    assert_eq!(first, vec![expected[0]]);
+    let second = JobRepo::list_due_retry_jobs(&pool, Some(first[0]), 1).await?;
+    assert_eq!(second, vec![expected[1]]);
+    assert!(JobRepo::list_due_retry_jobs(&pool, Some(second[0]), 1)
+        .await?
+        .is_empty());
+    Ok(())
+}
+
+/// A job with several due rows is listed once.
+#[tokio::test]
+async fn t8_a_job_with_several_due_rows_is_listed_once() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "a", true, Some(2)),
+            task_step(job, "b", true, Some(2)),
+        ],
+    )
+    .await?;
+    set_ready(&pool, job, "a", 1, Some(-1)).await?;
+    set_ready(&pool, job, "b", 2, Some(-1)).await?;
+    assert_eq!(
+        JobRepo::list_due_retry_jobs(&pool, None, 50).await?,
+        vec![job]
+    );
+    Ok(())
+}
+
+// ─── § 5: legacy rows ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn legacy_rows_are_listed_but_not_rows_of_this_release() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    let mut deferred_placeholder = task_step(job, "loop", false, None);
+    deferred_placeholder.action_type = "deferred".to_string();
+    deferred_placeholder.for_each_expr = Some("{{ input.xs }}".to_string());
+    let mut script_placeholder = script_step(job, "sloop", "ready");
+    script_placeholder.for_each_expr = Some("{{ input.xs }}".to_string());
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            task_step(job, "legacy", false, None),
+            task_step(job, "mine", true, Some(2)),
+            task_step(job, "fresh", false, None),
+            task_step(job, "done", false, None),
+            deferred_placeholder,
+            script_placeholder,
+            script_step(job, "worker", "ready"),
+        ],
+    )
+    .await?;
+    set_running(&pool, job, "legacy", 1).await?;
+    set_ready(&pool, job, "mine", 1, Some(30)).await?;
+    set_ready(&pool, job, "loop", 1, None).await?;
+    set_ready(&pool, job, "sloop", 1, None).await?;
+    set_ready(&pool, job, "worker", 1, None).await?;
+    sqlx::query("UPDATE job_step SET status = 'failed', retry_attempt = 1 WHERE job_id = $1 AND step_name = 'done'")
+        .bind(job)
+        .execute(&pool)
+        .await?;
+
+    let mut names: Vec<String> = JobRepo::list_legacy_task_rows(&pool)
+        .await?
+        .into_iter()
+        .map(|(_, n)| n)
+        .collect();
+    names.sort();
+    assert_eq!(names, vec!["legacy", "loop", "sloop"]);
+    Ok(())
+}

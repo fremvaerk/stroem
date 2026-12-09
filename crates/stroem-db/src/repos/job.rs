@@ -1100,9 +1100,12 @@ impl JobRepo {
         Ok(result.rows_affected() > 0)
     }
 
-    /// Live (`pending`/`running`) `type: task` children whose parent step is
-    /// no longer `running` — a timeout failed it, or the child was inserted
-    /// after that — at most `limit`, oldest first. Recovery cancels them.
+    /// Live (`pending`/`running`) **stale** `type: task` children: the parent
+    /// step is no longer `running` (a timeout failed it, or the child was
+    /// inserted after that), or the child's attempt
+    /// (`COALESCE(parent_step_attempt, 0)`) is not the step's `retry_attempt`
+    /// (a timeout retried the step while it ran, spec 2026-12-09 § 4.7). At
+    /// most `limit`, oldest first. Recovery cancels them.
     /// `agent_tool` children are not listed: an agent step's tool children
     /// are not its own execution.
     pub async fn list_orphaned_task_children(
@@ -1117,7 +1120,8 @@ impl JobRepo {
              WHERE c.parent_job_id IS NOT NULL \
                AND c.status IN ('pending', 'running') \
                AND c.source_type = 'task' \
-               AND s.status <> 'running' \
+               AND (s.status <> 'running' \
+                    OR COALESCE(c.parent_step_attempt, 0) <> s.retry_attempt) \
              ORDER BY c.created_at, c.job_id \
              LIMIT $1",
         )
@@ -1125,6 +1129,55 @@ impl JobRepo {
         .fetch_all(pool)
         .await
         .context("list orphaned task children")
+    }
+
+    /// The `pending`/`running` jobs that have a **due retry row** (spec
+    /// 2026-12-09 § 4.6): a `ready`, non-placeholder `type: task` row at
+    /// `retry_attempt > 0` whose `retry_at` has passed (or is unset — the
+    /// claim's due rule). Each job once, ordered by id, after `after` (the
+    /// retry loop's cursor), at most `limit`.
+    pub async fn list_due_retry_jobs(
+        pool: &PgPool,
+        after: Option<Uuid>,
+        limit: i64,
+    ) -> Result<Vec<Uuid>> {
+        sqlx::query_scalar(
+            "SELECT DISTINCT s.job_id FROM job_step s \
+             JOIN job j ON j.job_id = s.job_id \
+             WHERE s.status = 'ready' AND s.action_type = 'task' \
+               AND s.for_each_expr IS NULL AND s.retry_attempt > 0 \
+               AND (s.retry_at IS NULL OR s.retry_at <= NOW()) \
+               AND j.status IN ('pending', 'running') \
+               AND ($1::uuid IS NULL OR s.job_id > $1) \
+             ORDER BY s.job_id \
+             LIMIT $2",
+        )
+        .bind(after)
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("list jobs with a due task-step retry")
+    }
+
+    /// The **legacy** rows of the rollout precondition (spec 2026-12-09
+    /// § 5): a `ready`/`running` row of a live job at `retry_attempt > 0`
+    /// that is a task row, a still-deferred row, or a `for_each` placeholder,
+    /// and has no `input_template` (a row of this release in retry backoff
+    /// has one). Only a release older than Phase A could write such a row.
+    pub async fn list_legacy_task_rows(pool: &PgPool) -> Result<Vec<(Uuid, String)>> {
+        sqlx::query_as(
+            "SELECT s.job_id, s.step_name FROM job_step s \
+             JOIN job j ON j.job_id = s.job_id \
+             WHERE s.retry_attempt > 0 \
+               AND (s.action_type IN ('task', 'deferred') OR s.for_each_expr IS NOT NULL) \
+               AND s.status IN ('ready', 'running') \
+               AND j.status IN ('pending', 'running') \
+               AND s.input_template IS NULL \
+             ORDER BY s.job_id, s.step_name",
+        )
+        .fetch_all(pool)
+        .await
+        .context("list legacy task step rows")
     }
 
     /// Get active child jobs for a parent job (for recursive cancellation)
@@ -1203,6 +1256,12 @@ impl JobRepo {
     /// agent-tool child that would be born terminal is rejected at creation by
     /// the `agent_task_tool` endpoint instead.
     ///
+    /// Only the **current** child of the step (its attempt is the step's
+    /// `retry_attempt`, spec 2026-12-09 § 4.7): a stale child is never listed,
+    /// and a stale `cancelled` one is left to the cancellation path. Only a
+    /// child not yet handled (`metrics_recorded_at IS NULL`): a handled one is
+    /// not advanced again on every sibling event.
+    ///
     /// Execution quiescence is also required: a descendant with a `running` or
     /// `claimed` step of its own is still owned by a worker, so its terminal
     /// handling must not be consumed yet. A cancelled child in particular must
@@ -1227,11 +1286,13 @@ impl JobRepo {
             " FROM descendants j \
              WHERE j.source_type = 'task' \
                AND j.status IN ('completed', 'failed', 'cancelled', 'skipped') \
+               AND j.metrics_recorded_at IS NULL \
                AND EXISTS ( \
                    SELECT 1 FROM job_step s \
                    WHERE s.job_id = j.parent_job_id \
                      AND s.step_name = j.parent_step_name \
                      AND s.status = 'running' \
+                     AND s.retry_attempt = COALESCE(j.parent_step_attempt, 0) \
                ) \
                AND NOT EXISTS ( \
                    SELECT 1 FROM job_step ls \
