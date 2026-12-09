@@ -132,19 +132,48 @@ impl Settlement {
             );
         }
 
-        if child_job.status == JobStatus::Completed.as_ref() {
-            JobStepRepo::mark_completed(
-                &self.pool,
-                parent_job_id,
-                parent_step,
-                child_job.output.clone(),
-            )
-            .await?;
+        // The parent step is written only while it is `running`: a child that
+        // settles after its step left `running` (a step timeout failed it, a
+        // cancellation cancelled it) is stale and must not overwrite it. The
+        // `agent_tool` parse fallback above keeps its unguarded writes.
+        let guarded = child_job.source_type != "agent_tool";
+        let written = if child_job.status == JobStatus::Completed.as_ref() {
+            let output = child_job.output.clone();
+            if guarded {
+                JobStepRepo::mark_completed_if_running(
+                    &self.pool,
+                    parent_job_id,
+                    parent_step,
+                    output,
+                )
+                .await?
+            } else {
+                JobStepRepo::mark_completed(&self.pool, parent_job_id, parent_step, output)
+                    .await?;
+                true
+            }
         } else if child_job.status == JobStatus::Cancelled.as_ref() {
+            // Already guarded on `running`.
             JobStepRepo::mark_cancelled(&self.pool, parent_job_id, parent_step).await?;
+            true
         } else {
             let err = format!("Child job {} failed", child_job.job_id);
-            JobStepRepo::mark_failed(&self.pool, parent_job_id, parent_step, &err).await?;
+            if guarded {
+                JobStepRepo::mark_failed_if_running(&self.pool, parent_job_id, parent_step, &err)
+                    .await?
+            } else {
+                JobStepRepo::mark_failed(&self.pool, parent_job_id, parent_step, &err).await?;
+                true
+            }
+        };
+        if !written {
+            tracing::info!(
+                child = %child_job.job_id,
+                parent_job_id = %parent_job_id,
+                step = %parent_step,
+                status = %child_job.status,
+                "child job settled after its parent step left running; result not applied"
+            );
         }
 
         Box::pin(self.advance(parent_job_id)).await

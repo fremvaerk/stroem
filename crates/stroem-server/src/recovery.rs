@@ -181,6 +181,10 @@ async fn sweep(state: &AppState) -> Result<()> {
                 )
                 .await;
         }
+
+        // Also after an error above: the failure may have been written
+        // before a later part of the call failed.
+        cancel_children_of_timed_out_step(state, step_info.job_id, &step_info.step_name).await;
     }
 
     // Phase 2.5: Fail suspended approval steps that exceeded their timeout
@@ -311,6 +315,74 @@ async fn sweep(state: &AppState) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Phase 2, for a `type: task` step: once the timeout has taken the step out
+/// of `running`, cancel its live child job (`source_type = 'task'`, the
+/// step's `parent_step_name`) through the ordinary cancellation path. The
+/// failure is written FIRST: a child cancelled while the step is still
+/// `running` would settle the step `cancelled` through propagation, and the
+/// timeout would no longer apply. After it, the child's own terminal handling
+/// leaves the step alone (`Settlement::propagate` writes only a `running`
+/// step). A step still `running` (the failure was not applied: the child
+/// settled it first, or the write failed and the next sweep retries) is left
+/// alone. `agent_tool` children of a timed-out agent step are not touched.
+async fn cancel_children_of_timed_out_step(state: &AppState, job_id: uuid::Uuid, step_name: &str) {
+    match JobStepRepo::get_step(&state.pool, job_id, step_name).await {
+        Ok(Some(step)) if step.action_type == "task" && step.status != "running" => {}
+        Ok(_) => return,
+        Err(e) => {
+            tracing::error!(
+                "Failed to read timed-out step '{}/{}': {:#}",
+                job_id,
+                step_name,
+                e
+            );
+            return;
+        }
+    }
+    let children = match JobRepo::get_child_jobs(&state.pool, job_id).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!(
+                "Failed to list child jobs of timed-out step '{}/{}': {:#}",
+                job_id,
+                step_name,
+                e
+            );
+            return;
+        }
+    };
+    for child in children
+        .iter()
+        .filter(|c| c.source_type == "task" && c.parent_step_name.as_deref() == Some(step_name))
+    {
+        state.background_tasks.recovery_beat.beat();
+        tracing::warn!(
+            "Cancelling child job {} of timed-out step '{}/{}'",
+            child.job_id,
+            job_id,
+            step_name
+        );
+        state
+            .append_server_log(
+                child.job_id,
+                &format!(
+                    "[recovery] Parent step '{}' of job {} timed out, cancelling this job",
+                    step_name, job_id
+                ),
+            )
+            .await;
+        if let Err(e) = state.settlement().cancel(child.job_id).await {
+            tracing::error!(
+                "Failed to cancel child job {} of timed-out step '{}/{}': {:#}",
+                child.job_id,
+                job_id,
+                step_name,
+                e
+            );
+        }
+    }
 }
 
 /// Phase 4.5 (git-refs spec § 7.3, R7): `advance` every non-terminal pinned

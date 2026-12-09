@@ -857,6 +857,50 @@ impl JobStepRepo {
         Ok(())
     }
 
+    /// [`Self::mark_completed`], only while the step is `running`. Returns
+    /// whether it wrote. A child job's result settles its `type: task` step
+    /// through this: a step that already left `running` (a timeout failed
+    /// it, a cancellation cancelled it) is not overwritten by a stale child.
+    pub async fn mark_completed_if_running(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        output: Option<JsonValue>,
+    ) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE job_step SET status = 'completed', output = $1, completed_at = NOW() \
+             WHERE job_id = $2 AND step_name = $3 AND status = 'running'",
+        )
+        .bind(output)
+        .bind(job_id)
+        .bind(step_name)
+        .execute(pool)
+        .await
+        .context("Failed to mark running step as completed")?;
+        Ok(r.rows_affected() == 1)
+    }
+
+    /// [`Self::mark_failed`], only while the step is `running`. Returns
+    /// whether it wrote. See [`Self::mark_completed_if_running`].
+    pub async fn mark_failed_if_running(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+    ) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE job_step SET status = 'failed', error_message = $1, completed_at = NOW() \
+             WHERE job_id = $2 AND step_name = $3 AND status = 'running'",
+        )
+        .bind(error)
+        .bind(job_id)
+        .bind(step_name)
+        .execute(pool)
+        .await
+        .context("Failed to mark running step as failed")?;
+        Ok(r.rows_affected() == 1)
+    }
+
     /// A `type: task` dispatch failure, fenced like
     /// [`Self::claim_task_dispatch`]: written only while the step is
     /// `expected` AND its task stamp is `task_pin` (`None` = unstamped).
@@ -956,7 +1000,16 @@ impl JobStepRepo {
             }
         }
 
-        let outcome = match row.max_retries {
+        // `retry:` has no effect on a `type: task` step: its row may carry a
+        // budget (`build_step` persists step- or action-level `retry:`), but a
+        // reset to `ready` would dispatch a second child while the first one
+        // still runs. Treated as "no retry configured", so no `[retry]` line.
+        let max_retries = if row.action_type == "task" {
+            None
+        } else {
+            row.max_retries
+        };
+        let outcome = match max_retries {
             Some(max) if row.retry_attempt < max => {
                 let delay_secs = delay_for(&row);
                 let retry_at = Utc::now() + chrono::Duration::seconds(delay_secs as i64);
@@ -1013,7 +1066,7 @@ impl JobStepRepo {
                 .context("mark step failed")?;
                 FailOutcome::Failed {
                     attempt: row.retry_attempt,
-                    max: row.max_retries,
+                    max: max_retries,
                 }
             }
         };

@@ -996,6 +996,53 @@ async fn test_fail_or_retry_fails_when_no_retry_configured() -> Result<()> {
     Ok(())
 }
 
+/// A `type: task` step never takes the retry branch, whatever retry budget
+/// its row carries (`build_step` persists one from step- or action-level
+/// `retry:`): the outcome reports no retry configured, so no `[retry]` line.
+#[tokio::test]
+async fn test_fail_or_retry_never_retries_task_step() -> Result<()> {
+    let pool = setup_db().await?;
+    let job_id = make_job(&pool, "t").await?;
+    make_running_step_with_retry(&pool, job_id, "s", Some(2)).await?;
+    sqlx::query(
+        "UPDATE job_step SET action_type = 'task', required_ability = 'task', worker_id = NULL \
+         WHERE job_id = $1 AND step_name = 's'",
+    )
+    .bind(job_id)
+    .execute(&pool)
+    .await?;
+
+    let outcome = JobStepRepo::fail_or_retry(
+        &pool,
+        job_id,
+        "s",
+        "Step timed out",
+        &[StepStatus::Running],
+        |_| 7,
+        None,
+    )
+    .await?;
+    assert_eq!(
+        outcome,
+        FailOutcome::Failed {
+            attempt: 0,
+            max: None
+        }
+    );
+
+    let row = JobStepRepo::get_step(&pool, job_id, "s").await?.unwrap();
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.error_message.as_deref(), Some("Step timed out"));
+    assert_eq!(row.retry_attempt, 0, "unchanged");
+    assert!(row.retry_at.is_none());
+    assert_eq!(
+        row.retry_history.as_array().unwrap(),
+        &vec![seed_history_entry()],
+        "no retry entry is appended"
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_fail_or_retry_precondition() -> Result<()> {
     let pool = setup_db().await?;
