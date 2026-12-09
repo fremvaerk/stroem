@@ -1,6 +1,6 @@
 # Retry on `type: task` steps — Design
 
-Revision 8 (2026-12-09). Builds on Phase A (PR #26, branch
+Revision 9 (2026-12-09). Builds on Phase A (PR #26, branch
 `fix/task-step-retry-timeout`), which makes `retry:` have no effect on a
 `type: task` step on every path. This spec makes it work. Branch
 `feat/task-step-retry`, stacked on Phase A while #26 is open.
@@ -43,6 +43,9 @@ wake-up (D6), so D11 becomes a § 5.1 limit; reconcile keeps today's branch,
 narrowed to the current child and to children not yet handled, and a stale
 child that settles at creation is the existing TODO.md limit (§ 5.1). The
 leader warning skips rows of this release (§ 5).
+Revision 9 answers the eighth: a Phase 4.7 wake stops creating retry children
+at the sweep's deadline (§ 4.6); `for_each` instances follow their
+placeholder's activation (§ 4.10).
 
 ## 1. Problem
 
@@ -342,6 +345,15 @@ failure is only in `error_message`.
   Phase 4.6 (`StalledSweepBounds`, a cursor, one beat per job; a failed
   listing is logged and the sweep goes on). A wake that could not dispatch
   (a transient pin error) leaves the row due for the next sweep.
+- **Bounded inside one job.** Phase 4.7's `advance` carries the sweep's
+  deadline (the end of its `StalledSweepBounds` budget). The task dispatch
+  pass then starts no new child of a row at `retry_attempt > 0` after that
+  deadline, and beats once per child it creates; the other due rows stay
+  `ready` and due, and the next sweep (or an event of the job) dispatches
+  them. A `for_each` with thousands of retries due together therefore cannot
+  hold the recovery leader past one budget, and recovery's timeout phases run
+  at the next sweep. An `advance` from an event carries no deadline, as
+  today (a first dispatch of a large loop is unchanged).
 - `RetryScheduled` for a `type: task` row does not advance the job (as for
   a worker row): the row waits for Phase 4.7, or for an event of the job
   after `retry_at`.
@@ -431,7 +443,11 @@ failure is only in `error_message`.
 
 - Server config `task_step_retry: bool`, default `false`. While it is on,
   row creation writes the template (§ 4.3) and `build_step` writes the
-  (clamped, D9) budget on a `type: task` row. While it is off, neither: a
+  (clamped, D9) budget on a `type: task` row. A `for_each` placeholder's
+  creation decides for all its instances: expansion copies the placeholder's
+  template and budget whatever the switch is at expansion time (a loop behind
+  an approval that is expanded after the switch went off still retries). The
+  rollback drain covers such a placeholder (§ 5). While it is off, neither: a
   task row is as in Phase A. The deferred resolve writes a task row's budget
   only when the row has a template, so the switch at the row's creation
   decides, not the switch at its resolve. A row keeps what it was created
@@ -585,7 +601,9 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
     suspends it, and, as the last step of a nested job, settles that job and
     propagates to its parent; a permanent pin error during the backoff
     settles the job and propagates; a transient one leaves the row due for
-    the next sweep.
+    the next sweep. A Phase 4.7 wake that reaches the sweep's deadline leaves
+    the remaining due rows `ready`, and another job's step timeout is
+    enforced at the next sweep.
 19. The user cancels the current child and its worker holds the
     acknowledgement past the step timeout: the timeout fails the step
     ("Step timed out", no retry), no second child is created, and the child's
@@ -618,7 +636,8 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
     a `ready` legacy `for_each` placeholder gets no child from dispatch; the
     precondition query lists a spent placeholder that is still deferred.
 28. Switch off: no budget and no template on new task rows; behaviour as
-    Phase A.
+    Phase A. A `for_each` placeholder created with the switch on and expanded
+    after it went off gives instances that retry.
 29. Each failed child fires its own task-level `on_error` (D3 as
     recommended).
 30. The job detail API returns `child_jobs[].attempt`: the stamp, `null` for
