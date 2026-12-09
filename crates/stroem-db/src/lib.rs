@@ -16,7 +16,7 @@ pub use repos::job::{
 pub use repos::job_ref_pin::{JobRefPinRepo, JobRefPinRow};
 pub use repos::job_step::{
     ClaimIdentity, DeferredWrite, FailOutcome, JobStepRepo, JobStepRow, NewJobStep, ReleaseOutcome,
-    Seed, StaleStepInfo, StepDurationStatsRow, WorkerStepRow,
+    Seed, StaleStepInfo, StepDurationStatsRow, TaskFailCause, TaskFailure, WorkerStepRow,
 };
 pub use repos::oauth_authorization_code::{OAuthAuthorizationCodeRepo, OAuthAuthorizationCodeRow};
 pub use repos::oauth_client::{OAuthClientRepo, OAuthClientRow};

@@ -320,6 +320,25 @@ pub enum FailOutcome {
     },
 }
 
+/// Why a `type: task` step failed, for [`JobStepRepo::fail_or_retry_task`]
+/// (spec 2026-12-09 § 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskFailCause {
+    /// The current child job ended `failed`.
+    ChildFailed,
+    /// The step timed out (recovery Phase 2).
+    Timeout,
+}
+
+/// A `type: task` step failure and the attempt it belongs to: the child's
+/// attempt (`COALESCE(parent_step_attempt, 0)`) or the attempt recovery
+/// selected. A row at another attempt is `NotApplied`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub attempt: i32,
+    pub cause: TaskFailCause,
+}
+
 /// Who holds a claim: the worker and the `started_at` the claim SQL wrote.
 /// Equal only for the very claim that produced it — a release and a reclaim,
 /// even by the same worker, stamp a new `started_at` (spec 2026-10-02 § 7.2).
@@ -996,6 +1015,63 @@ impl JobStepRepo {
         delay_for: impl FnOnce(&JobStepRow) -> u64,
         expected_claim: Option<ClaimIdentity>,
     ) -> Result<FailOutcome> {
+        Self::fail_or_retry_inner(
+            pool,
+            job_id,
+            step_name,
+            error,
+            expected,
+            delay_for,
+            expected_claim,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::fail_or_retry`] for a `type: task` row (spec 2026-12-09
+    /// § 4.4), in the same transaction shape (job `FOR SHARE`, step
+    /// `FOR UPDATE`, then, for a timeout, the current child `FOR SHARE`: the
+    /// lock order parent job, parent step, child job).
+    ///
+    /// `NotApplied` unless the row is a `running` task row at
+    /// `task.attempt`. It retries only when all hold: the row is eligible
+    /// (`input_template IS NOT NULL`) with budget left, its job is live, and
+    /// for [`TaskFailCause::Timeout`] the current child (the child whose
+    /// `COALESCE(parent_step_attempt, 0)` is the row's attempt) is
+    /// `pending`/`running`. Otherwise the row is `failed` with
+    /// `Failed { max: None }` for a terminal or missing child.
+    pub async fn fail_or_retry_task(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+        task: TaskFailure,
+        delay_for: impl FnOnce(&JobStepRow) -> u64,
+    ) -> Result<FailOutcome> {
+        Self::fail_or_retry_inner(
+            pool,
+            job_id,
+            step_name,
+            error,
+            &[StepStatus::Running],
+            delay_for,
+            None,
+            Some(task),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_or_retry_inner(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+        expected: &[StepStatus],
+        delay_for: impl FnOnce(&JobStepRow) -> u64,
+        expected_claim: Option<ClaimIdentity>,
+        task: Option<TaskFailure>,
+    ) -> Result<FailOutcome> {
         let mut tx = pool.begin().await.context("begin fail_or_retry")?;
 
         // The job row `FOR SHARE` first (the lock order of `release_claim`):
@@ -1044,15 +1120,56 @@ impl JobStepRepo {
             }
         }
 
+        if let Some(t) = task {
+            if row.action_type != "task" || row.retry_attempt != t.attempt {
+                if let Err(e) = tx.rollback().await {
+                    tracing::debug!("fail_or_retry rollback after NotApplied: {e:#}");
+                }
+                return Ok(FailOutcome::NotApplied);
+            }
+        }
+
+        // A timeout retries only while the current child is live: a terminal
+        // child's result was not delivered (or was lost), and a missing one
+        // never started, so a successor would not replace a running attempt.
+        let current_child_live = match task {
+            Some(TaskFailure {
+                attempt,
+                cause: TaskFailCause::Timeout,
+            }) => {
+                let statuses: Vec<String> = sqlx::query_scalar(
+                    "SELECT status FROM job \
+                     WHERE parent_job_id = $1 AND parent_step_name = $2 \
+                       AND source_type = 'task' \
+                       AND COALESCE(parent_step_attempt, 0) = $3 \
+                     FOR SHARE",
+                )
+                .bind(job_id)
+                .bind(step_name)
+                .bind(attempt)
+                .fetch_all(&mut *tx)
+                .await
+                .context("lock current child for a task step timeout")?;
+                statuses.iter().any(|s| s == "pending" || s == "running")
+            }
+            _ => true,
+        };
+
         // Treated as "no retry configured" (no `[retry]` line either):
-        // * a `type: task` step — `retry:` has no effect on it; a row created
-        //   before 2026-12-09 may still carry a budget, and a reset to `ready`
-        //   would dispatch a second child while the first one still runs;
+        // * a `type: task` step, unless the failure came through
+        //   `fail_or_retry_task` for an eligible row (it has an
+        //   `input_template`, spec 2026-12-09 § 4.3) — a reset to `ready`
+        //   dispatches a new child, so only the current attempt's failure may
+        //   do it; a timeout additionally needs a live current child;
         // * a `for_each` placeholder — it has no execution of its own; its
         //   instances carry the budget and retry themselves;
         // * a step of a job that is no longer live — the kill report of a
         //   cancelled job's step must not put it back to `ready`.
-        let max_retries = if row.action_type == "task" || row.for_each_expr.is_some() || !job_live {
+        let task_may_retry = task.is_some() && row.input_template.is_some() && current_child_live;
+        let max_retries = if (row.action_type == "task" && !task_may_retry)
+            || row.for_each_expr.is_some()
+            || !job_live
+        {
             None
         } else {
             row.max_retries
@@ -1060,7 +1177,8 @@ impl JobStepRepo {
         let outcome = match max_retries {
             Some(max) if row.retry_attempt < max => {
                 let delay_secs = delay_for(&row);
-                let retry_at = Utc::now() + chrono::Duration::seconds(delay_secs as i64);
+                // `clock_timestamp()` after the locks above, on the clock a
+                // task dispatch claim compares against (spec 2026-12-09 § 4.6).
                 sqlx::query(
                     r#"
                     UPDATE job_step
@@ -1074,7 +1192,7 @@ impl JobStepRepo {
                         retry_attempt = retry_attempt + 1,
                         status = 'ready',
                         ready_at = NOW(),
-                        retry_at = $4,
+                        retry_at = clock_timestamp() + make_interval(secs => $4::double precision),
                         worker_id = NULL,
                         started_at = NULL,
                         completed_at = NULL,
@@ -1088,7 +1206,7 @@ impl JobStepRepo {
                 .bind(job_id)
                 .bind(step_name)
                 .bind(error)
-                .bind(retry_at)
+                .bind(delay_secs as f64)
                 .execute(&mut *tx)
                 .await
                 .context("schedule step retry")?;

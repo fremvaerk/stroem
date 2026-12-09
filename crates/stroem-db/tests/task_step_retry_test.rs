@@ -2,8 +2,9 @@
 //! the repository layer. Test numbers (T1…) are the spec's § 6 numbers.
 
 use anyhow::Result;
+use serde_json::json;
 use sqlx::PgPool;
-use stroem_db::{JobRepo, JobStepRepo, NewJobStep};
+use stroem_db::{FailOutcome, JobRepo, JobStepRepo, NewJobStep, TaskFailCause, TaskFailure};
 use uuid::Uuid;
 
 async fn make_job(pool: &PgPool) -> Result<Uuid> {
@@ -106,5 +107,360 @@ async fn t18d_pool_insert_of_2150_rows_succeeds() -> Result<()> {
         .collect();
     JobStepRepo::create_steps(&pool, &steps).await?;
     assert_eq!(count_steps(&pool, job_id).await?, 2150);
+    Ok(())
+}
+
+// ─── helpers for `type: task` rows and their children ─────────────────
+
+/// A `type: task` row. `eligible` writes an `input_template` (the switch
+/// was on at creation); `max_retries` is the budget column.
+fn task_step(job_id: Uuid, name: &str, eligible: bool, max_retries: Option<i32>) -> NewJobStep {
+    NewJobStep {
+        job_id,
+        step_name: name.to_string(),
+        action_name: "child".to_string(),
+        action_type: "task".to_string(),
+        input: Some(json!({"x": "{{ input.x }}"})),
+        input_template: eligible.then(|| json!({"x": "{{ input.x }}"})),
+        status: "ready".to_string(),
+        runner: "none".to_string(),
+        max_retries,
+        retry_backoff_secs: Some(5),
+        ..Default::default()
+    }
+}
+
+/// Put the row at `attempt`, `running` (as after a claim).
+async fn set_running(pool: &PgPool, job_id: Uuid, step: &str, attempt: i32) -> Result<()> {
+    sqlx::query(
+        "UPDATE job_step SET status = 'running', started_at = NOW(), retry_attempt = $3 \
+         WHERE job_id = $1 AND step_name = $2",
+    )
+    .bind(job_id)
+    .bind(step)
+    .bind(attempt)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+/// A `type: task` child of `parent`'s `step`, stamped with `attempt`
+/// (`None` = unstamped), in `status`.
+async fn make_child(
+    pool: &PgPool,
+    parent: Uuid,
+    step: &str,
+    attempt: Option<i32>,
+    status: &str,
+) -> Result<Uuid> {
+    let child = make_job(pool).await?;
+    sqlx::query(
+        "UPDATE job SET parent_job_id = $2, parent_step_name = $3, source_type = 'task', \
+                        parent_step_attempt = $4, status = $5 WHERE job_id = $1",
+    )
+    .bind(child)
+    .bind(parent)
+    .bind(step)
+    .bind(attempt)
+    .bind(status)
+    .execute(pool)
+    .await?;
+    Ok(child)
+}
+
+async fn step_row(pool: &PgPool, job_id: Uuid, step: &str) -> Result<stroem_db::JobStepRow> {
+    Ok(JobStepRepo::get_step(pool, job_id, step)
+        .await?
+        .expect("step exists"))
+}
+
+fn child_failed(attempt: i32) -> TaskFailure {
+    TaskFailure {
+        attempt,
+        cause: TaskFailCause::ChildFailed,
+    }
+}
+
+fn timeout(attempt: i32) -> TaskFailure {
+    TaskFailure {
+        attempt,
+        cause: TaskFailCause::Timeout,
+    }
+}
+
+// ─── T1: fail_or_retry_task ───────────────────────────────────────────
+
+#[tokio::test]
+async fn t1_eligible_task_row_with_budget_retries_on_child_failure() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 0).await?;
+
+    let out = JobStepRepo::fail_or_retry_task(
+        &pool,
+        job,
+        "run",
+        "Child job c failed",
+        child_failed(0),
+        |_| 7,
+    )
+    .await?;
+    assert_eq!(
+        out,
+        FailOutcome::RetryScheduled {
+            attempt: 1,
+            max: 2,
+            delay_secs: 7
+        }
+    );
+    let row = step_row(&pool, job, "run").await?;
+    assert_eq!(row.status, "ready");
+    assert_eq!(row.retry_attempt, 1);
+    assert!(row.retry_at.is_some());
+    assert_eq!(row.retry_history[0]["error"], json!("Child job c failed"));
+    Ok(())
+}
+
+#[tokio::test]
+async fn t1_task_row_without_template_never_retries() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", false, Some(2))]).await?;
+    set_running(&pool, job, "run", 0).await?;
+
+    let out = JobStepRepo::fail_or_retry_task(
+        &pool,
+        job,
+        "run",
+        "Child job c failed",
+        child_failed(0),
+        |_| 7,
+    )
+    .await?;
+    assert_eq!(
+        out,
+        FailOutcome::Failed {
+            attempt: 0,
+            max: None
+        }
+    );
+    assert_eq!(step_row(&pool, job, "run").await?.status, "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn t1_failure_of_another_attempt_is_not_applied() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 1).await?;
+
+    let out = JobStepRepo::fail_or_retry_task(
+        &pool,
+        job,
+        "run",
+        "Child job c failed",
+        child_failed(0),
+        |_| 7,
+    )
+    .await?;
+    assert_eq!(out, FailOutcome::NotApplied);
+    let row = step_row(&pool, job, "run").await?;
+    assert_eq!(row.status, "running");
+    assert_eq!(row.retry_attempt, 1);
+    Ok(())
+}
+
+#[tokio::test]
+async fn t1_exhausted_budget_fails_the_row() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(1))]).await?;
+    set_running(&pool, job, "run", 1).await?;
+
+    let out = JobStepRepo::fail_or_retry_task(
+        &pool,
+        job,
+        "run",
+        "Child job d failed",
+        child_failed(1),
+        |_| 7,
+    )
+    .await?;
+    assert_eq!(
+        out,
+        FailOutcome::Failed {
+            attempt: 1,
+            max: Some(1)
+        }
+    );
+    let row = step_row(&pool, job, "run").await?;
+    assert_eq!(row.status, "failed");
+    assert_eq!(row.error_message.as_deref(), Some("Child job d failed"));
+    Ok(())
+}
+
+/// The Phase A rule stays for every other caller: `fail_or_retry` never
+/// retries a task row, even an eligible one.
+#[tokio::test]
+async fn t1_plain_fail_or_retry_never_retries_a_task_row() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 0).await?;
+
+    let out = JobStepRepo::fail_or_retry(&pool, job, "run", "x", &[], |_| 7, None).await?;
+    assert_eq!(
+        out,
+        FailOutcome::Failed {
+            attempt: 0,
+            max: None
+        }
+    );
+    Ok(())
+}
+
+// ─── T2: the timeout write of a task row ──────────────────────────────
+
+#[tokio::test]
+async fn t2_timeout_with_a_live_current_child_retries() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 1).await?;
+    make_child(&pool, job, "run", Some(0), "cancelled").await?;
+    make_child(&pool, job, "run", Some(1), "running").await?;
+
+    let out =
+        JobStepRepo::fail_or_retry_task(&pool, job, "run", "Step timed out", timeout(1), |_| 7)
+            .await?;
+    assert!(
+        matches!(out, FailOutcome::RetryScheduled { attempt: 2, .. }),
+        "{out:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn t2_timeout_with_a_terminal_current_child_fails() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 0).await?;
+    make_child(&pool, job, "run", Some(0), "cancelled").await?;
+
+    let out =
+        JobStepRepo::fail_or_retry_task(&pool, job, "run", "Step timed out", timeout(0), |_| 7)
+            .await?;
+    assert_eq!(
+        out,
+        FailOutcome::Failed {
+            attempt: 0,
+            max: None
+        }
+    );
+    assert_eq!(step_row(&pool, job, "run").await?.status, "failed");
+    Ok(())
+}
+
+#[tokio::test]
+async fn t2_timeout_with_no_current_child_fails() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 1).await?;
+    // Only a child of attempt 0: attempt 1 has none.
+    make_child(&pool, job, "run", Some(0), "running").await?;
+
+    let out =
+        JobStepRepo::fail_or_retry_task(&pool, job, "run", "Step timed out", timeout(1), |_| 7)
+            .await?;
+    assert_eq!(
+        out,
+        FailOutcome::Failed {
+            attempt: 1,
+            max: None
+        }
+    );
+    Ok(())
+}
+
+/// An unstamped child is attempt 0.
+#[tokio::test]
+async fn t2_timeout_with_a_live_unstamped_child_at_attempt_0_retries() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 0).await?;
+    make_child(&pool, job, "run", None, "running").await?;
+
+    let out =
+        JobStepRepo::fail_or_retry_task(&pool, job, "run", "Step timed out", timeout(0), |_| 7)
+            .await?;
+    assert!(
+        matches!(out, FailOutcome::RetryScheduled { attempt: 1, .. }),
+        "{out:?}"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn t2_timeout_selected_at_an_earlier_attempt_is_not_applied() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 1).await?;
+    make_child(&pool, job, "run", Some(1), "running").await?;
+
+    let out =
+        JobStepRepo::fail_or_retry_task(&pool, job, "run", "Step timed out", timeout(0), |_| 7)
+            .await?;
+    assert_eq!(out, FailOutcome::NotApplied);
+    assert_eq!(step_row(&pool, job, "run").await?.status, "running");
+    Ok(())
+}
+
+// ─── T9: retry_at on the database clock, after the locks ──────────────
+
+/// A failure that waits on a held step lock writes a deadline measured from
+/// when it got the lock, not from when it was called.
+#[tokio::test]
+async fn t9_retry_at_counts_from_after_a_held_lock() -> Result<()> {
+    let pool = stroem_test_support::test_pool().await;
+    let job = make_job(&pool).await?;
+    JobStepRepo::create_steps(&pool, &[task_step(job, "run", true, Some(2))]).await?;
+    set_running(&pool, job, "run", 0).await?;
+
+    let mut holder = pool.begin().await?;
+    sqlx::query("SELECT 1 FROM job_step WHERE job_id = $1 AND step_name = 'run' FOR UPDATE")
+        .bind(job)
+        .execute(&mut *holder)
+        .await?;
+    let p2 = pool.clone();
+    let failing = tokio::spawn(async move {
+        JobStepRepo::fail_or_retry_task(
+            &p2,
+            job,
+            "run",
+            "Child job c failed",
+            child_failed(0),
+            |_| 5,
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+    let released_at: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(&mut *holder)
+        .await?;
+    holder.commit().await?;
+    failing.await??;
+
+    let row = step_row(&pool, job, "run").await?;
+    let retry_at = row.retry_at.expect("retry_at written");
+    assert!(
+        retry_at >= released_at + chrono::Duration::seconds(5),
+        "retry_at {retry_at} must be at least 5 s after the lock release {released_at}"
+    );
     Ok(())
 }
