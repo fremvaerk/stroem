@@ -44,11 +44,11 @@
 **Interfaces:**
 - Produces: `JobStepRow.input_template: Option<JsonValue>`, `NewJobStep.input_template: Option<JsonValue>`, `JobRow.parent_step_attempt: Option<i32>`; `create_steps_tx` writes at most `STEP_INSERT_CHUNK = 1000` rows per statement on the same executor.
 
-- [ ] Step 1: Write T18d at the repo level: `create_steps_tx` inside one transaction with 2 150 `NewJobStep`s succeeds and all rows exist; a forced failure in the second chunk (duplicate `step_name` at index 1 500) rolls back every row. Run: RED ("too many arguments" / bind-limit error on 2 150 × 31 params once the column is added).
-- [ ] Step 2: Migration: `ALTER TABLE job ADD COLUMN IF NOT EXISTS parent_step_attempt INTEGER;` and `ALTER TABLE job_step ADD COLUMN IF NOT EXISTS input_template JSONB;` with a header comment (catalog-only, nullable, no default).
-- [ ] Step 3: Add the columns to the row structs, `step_columns!`, the job column list and the insert (31 columns); chunk the insert. `create_steps_tx` must take an executor that can run several statements (change the bound to `&mut PgConnection` / `Acquire` as needed; keep `create_steps(pool, …)` working by opening a transaction).
-- [ ] Step 4: Run stroem-db tests; GREEN.
-- [ ] Step 5: Commit `feat(db): migration 056 (parent_step_attempt, input_template), chunked step insert`. Also fix the spec's stale § 4.5 sentence ("`RetryScheduled` → start the wake-up") to "the row waits for the retry loop (§ 4.6)" in this commit.
+- [x] Step 1: Write T18d at the repo level: `create_steps_tx` inside one transaction with 2 150 `NewJobStep`s succeeds and all rows exist; a forced failure in the second chunk (duplicate `step_name` at index 1 500) rolls back every row. Run: RED ("too many arguments" / bind-limit error on 2 150 × 31 params once the column is added).
+- [x] Step 2: Migration: `ALTER TABLE job ADD COLUMN IF NOT EXISTS parent_step_attempt INTEGER;` and `ALTER TABLE job_step ADD COLUMN IF NOT EXISTS input_template JSONB;` with a header comment (catalog-only, nullable, no default).
+- [x] Step 3: Add the columns to the row structs, `step_columns!`, the job column list and the insert (31 columns); chunk the insert. `create_steps_tx` must take an executor that can run several statements (change the bound to `&mut PgConnection` / `Acquire` as needed; keep `create_steps(pool, …)` working by opening a transaction).
+- [x] Step 4: Run stroem-db tests; GREEN.
+- [x] Step 5: Commit `feat(db): migration 056 (parent_step_attempt, input_template), chunked step insert`. Also fix the spec's stale § 4.5 sentence ("`RetryScheduled` → start the wake-up") to "the row waits for the retry loop (§ 4.6)" in this commit. Done 2026-12-09: ee71c53f.
 
 ### Task 2: Attempt-aware repo writes (stroem-db)
 
@@ -71,7 +71,7 @@
   - `JobRepo::mark_failed_tx` gets a status check (`pending`/`running`) and returns `bool` applied (T12).
   - `create_retry_job`'s update becomes `GREATEST(retry_at, $deadline)` (T10, in `settlement/retry.rs`; test here or in Task 6).
   - The deferred resolve writes a task budget only when `input_template IS NOT NULL` and never writes the template (T11).
-- [ ] Steps: one RED → GREEN → commit cycle per bullet group (fail/retry T1/T2/T9; child writes T5; pre-claim and claim T3/T4; listings T6/T7/T8; compensation T12; resolve/expansion T11). Commit messages `feat(db): …`.
+- [x] Steps: one RED → GREEN → commit cycle per bullet group (fail/retry T1/T2/T9; child writes T5; pre-claim and claim T3/T4; listings T6/T7/T8; compensation T12; resolve/expansion T11). Commit messages `feat(db): …`. Done 2026-12-09: 324ee94e, 555d9c09, 8bf99c33, ccb70f0d, ff84e01e.
 
 ### Task 3: Switch, template and budget at row creation
 
@@ -82,7 +82,7 @@
 **Interfaces:**
 - Consumes: Task 1 columns.
 - Produces: with `defaults.task_step_retry`, a task row has `input_template = flow input` and the clamped budget; a deferred row has `input_template`; otherwise neither. `fn clamp_task_retry(RetryCols) -> RetryCols` (D9).
-- [ ] Steps: T32 RED (both switch states) → implement → GREEN → commit `feat(server): task_step_retry switch writes template and budget`.
+- [x] Steps: T32 RED (both switch states) → implement → GREEN → commit `feat(server): task_step_retry switch writes template and budget`. Done 2026-12-09: 8a5f39a4.
 
 ### Task 4: Dispatch claim in the creation transaction
 
@@ -93,7 +93,7 @@
 **Interfaces:**
 - Consumes: Task 2 `claim_task_dispatch_tx`, guarded pre-claim writes.
 - Produces: `pub(crate) struct TaskClaim { job_id: Uuid, step_name: String, observed_attempt: i32, task_pin: Option<(String,String,String)>, display_input: JsonValue }` passed to `create_job_for_task_inner` (new `claim: Option<TaskClaim>` parameter); a lost claim returns `Err` carrying `TaskClaimLost` (typed, `downcast_ref`). The child `INSERT` writes `parent_step_attempt = observed_attempt`. Dispatch renders `COALESCE(input_template, input)`; no separate `update_input` after the claim. The pass skips placeholder rows and (outside the retry scope, Task 7) rows at attempt > 0; it skips attempt > 0 rows that are not due.
-- [ ] Steps: RED for each named test → implement → GREEN → existing `task_step_retry_test` (Phase A) and dispatch tests green → commit `feat(server): claim task dispatch in the child creation transaction`.
+- [x] Steps: RED for each named test → implement → GREEN → existing `task_step_retry_test` (Phase A) and dispatch tests green → commit `feat(server): claim task dispatch in the child creation transaction`. Done 2026-12-09: 3ba379b2.
 
 ### Task 5: Child results, timeout and stale children
 
@@ -104,12 +104,12 @@
 **Interfaces:**
 - Consumes: Task 2 writes; Task 4 stamp.
 - Produces: `Settlement::task_step_failed(job_id, step_name, error, task: TaskFailure) -> Result<FailOutcome>` (server-log line as `step_failed`; `Failed` → advance; `RetryScheduled` → no advance; `NotApplied` → log "child result not applied", advance).
-- [ ] Steps: RED per test → implement → GREEN → commit `feat(server): retry a type: task step on child failure and timeout`.
+- [x] Steps: RED per test → implement → GREEN → commit `feat(server): retry a type: task step on child failure and timeout`. Done 2026-12-09: 7323f5f6, 45fb17d5 (validation warnings removed).
 
 ### Task 6: Retry-loop-independent integration cases
 
 **Files:** `crates/stroem-server/tests/task_step_retry_test.rs`
-- [ ] T18c (both switch states), T21 + a tick after the cancel, T25 (templated ref), T28, T10 → RED/GREEN as needed → commit `test(server): task step retry interactions`.
+- [x] T18c (both switch states), T21 + a tick after the cancel, T25 (templated ref), T28, T10 → RED/GREEN as needed → commit `test(server): task step retry interactions`. Done 2026-12-09: d1ab77ae, 83df5b64.
 
 ### Task 7: `retry_wake` loop, scope, beats, health
 
@@ -121,7 +121,7 @@
 **Interfaces:**
 - Produces: `pub async fn retry_wake::scope<F: Future>(beat: Arc<Heartbeat>, f: F) -> F::Output` (tokio `task_local!`), `pub fn retry_wake::in_scope() -> bool`, `pub fn retry_wake::beat()` (no-op outside), `pub async fn retry_wake::tick(state: &AppState, cursor: &mut Option<Uuid>) -> Result<usize>` (≤ 50 jobs, `advance` each inside `scope`, cursor moves past every job), `pub async fn retry_wake::run(state, …)` (loop every `recovery.sweep_interval_secs`, `AliveGuard`, beats per tick and per job).
 - Beat counter for tests: `Heartbeat` exposes a beat count or the test scope uses a counting heartbeat (choose the smallest change).
-- [ ] Steps: RED per test (T18a first: a sibling's `advance` must not dispatch a due attempt-1 row) → implement → GREEN → full suite (Task 8 precondition) → commit `feat(server): retry_wake loop, the only creator of retry children`.
+- [x] Steps: RED per test (T18a first: a sibling's `advance` must not dispatch a due attempt-1 row) → implement → GREEN → full suite (Task 8 precondition) → commit `feat(server): retry_wake loop, the only creator of retry children`. Done 2026-12-09: 3e41ccf5, e893b441, 07f17cc1, 96555838, dffa3559, a650967b.
 
 ### Task 8: API `attempt`, UI label, e2e, docs
 
