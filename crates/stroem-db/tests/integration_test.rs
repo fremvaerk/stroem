@@ -3715,6 +3715,54 @@ async fn test_retention_counts_from_completion_not_creation() -> Result<()> {
     Ok(())
 }
 
+/// Retention keeps a terminal job while it has a live child: deleting it
+/// would detach the child (`parent_job_id` → NULL), and recovery could no
+/// longer find the child as an orphaned `type: task` child.
+#[tokio::test]
+async fn test_retention_keeps_terminal_parent_with_live_child() -> Result<()> {
+    let pool = setup_db().await?;
+    let mut parents = Vec::new();
+    for child_status in [None, Some("completed"), Some("pending"), Some("running")] {
+        let parent = Uuid::new_v4();
+        sqlx::query(
+            "INSERT INTO job (job_id, workspace, task_name, mode, status, source_type, created_at, completed_at) \
+             VALUES ($1, 'default', 't', 'distributed', 'failed', 'api', \
+                     NOW() - make_interval(days => 40), NOW() - make_interval(days => 35))",
+        )
+        .bind(parent)
+        .execute(&pool)
+        .await?;
+        if let Some(status) = child_status {
+            sqlx::query(
+                "INSERT INTO job (job_id, workspace, task_name, mode, status, source_type, \
+                                  parent_job_id, parent_step_name) \
+                 VALUES ($1, 'default', 'c', 'distributed', $2, 'task', $3, 'run')",
+            )
+            .bind(Uuid::new_v4())
+            .bind(status)
+            .bind(parent)
+            .execute(&pool)
+            .await?;
+        }
+        parents.push((child_status, parent));
+    }
+
+    let swept: Vec<Uuid> = JobRepo::get_old_terminal_jobs(&pool, 30.0, 1000)
+        .await?
+        .into_iter()
+        .map(|j| j.job_id)
+        .collect();
+    for (child_status, parent) in parents {
+        let live_child = matches!(child_status, Some("pending" | "running"));
+        assert_eq!(
+            swept.contains(&parent),
+            !live_child,
+            "child {child_status:?}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_job_stores_revision() -> Result<()> {
     let pool = setup_db().await?;

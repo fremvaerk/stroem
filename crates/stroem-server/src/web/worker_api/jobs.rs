@@ -642,6 +642,46 @@ async fn release_or_fail_claim(
     }
 }
 
+/// A claim of a step whose job is no longer `pending`/`running`: the step is
+/// not run. `release_claim` takes the job row `FOR SHARE` and, for a terminal
+/// job, cancels this step and every pending/ready/suspended sibling; then
+/// terminal handling runs (the drain gate sees no claimed step any more).
+async fn cancel_claim_of_terminal_job(
+    state: &Arc<AppState>,
+    step: &JobStepRow,
+    claim: ClaimIdentity,
+) -> Result<Response, AppError> {
+    let outcome = JobStepRepo::release_claim(
+        &state.pool,
+        step.job_id,
+        &step.step_name,
+        claim,
+        chrono::Duration::zero(),
+        MAX_PIN_RELEASES,
+    )
+    .await
+    .context("cancel claim of a terminal job")?;
+    if outcome == ReleaseOutcome::Cancelled {
+        state
+            .append_server_log(
+                step.job_id,
+                &format!(
+                    "[claim] Step '{}' was claimed after the job ended; step cancelled",
+                    step.step_name
+                ),
+            )
+            .await;
+        if let Err(e) = state
+            .settlement()
+            .step_settled(step.job_id, &step.step_name)
+            .await
+        {
+            tracing::error!(job_id = %step.job_id, "settle after cancelled claim: {:#}", e);
+        }
+    }
+    Ok(Json(ClaimResponse::no_work()).into_response())
+}
+
 /// The configs a claim renders with (spec § 7.2 table), plus the redaction
 /// values of every pin among them.
 struct ClaimConfigs {
@@ -968,6 +1008,15 @@ pub async fn claim_job(
             )));
         }
     };
+
+    // A `ready` row of a job that is no longer live: a retry that committed
+    // just before a cancel, a cancel interrupted between its job write and its
+    // step writes, or an agent step that a late tool result put back to
+    // `ready`. Never run it: cancel it and its siblings under the job lock
+    // (`release_claim`'s terminal-job branch) and finish the job.
+    if !matches!(job.status.as_str(), "pending" | "running") {
+        return cancel_claim_of_terminal_job(&state, &step, claim).await;
+    }
 
     // Spec § 7.2: the job's own config (its pin when the job is pinned) and
     // the step's owner config (its action pin, else the owner's live config).

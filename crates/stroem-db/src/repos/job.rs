@@ -1569,7 +1569,10 @@ impl JobRepo {
     /// `retry_of_job_id` FK then rejected the insert. The redundant `created_at`
     /// bound keeps the scan on its index (`completed_at >= created_at`).
     ///
-    /// Only considers jobs with status `completed`, `failed`, `cancelled` or `skipped`.
+    /// Only considers jobs with status `completed`, `failed`, `cancelled` or `skipped`,
+    /// and never one with a live (`pending`/`running`) child: deleting it would
+    /// detach the child (`parent_job_id` → NULL), and recovery could no longer
+    /// find it as an orphaned `type: task` child.
     /// Callers should loop until an empty result is returned to process all matching rows.
     pub async fn get_old_terminal_jobs(
         pool: &PgPool,
@@ -1581,6 +1584,9 @@ impl JobRepo {
              WHERE status IN ('completed', 'failed', 'cancelled', 'skipped') \
                AND created_at < NOW() - make_interval(secs => $1::double precision) \
                AND COALESCE(completed_at, created_at) < NOW() - make_interval(secs => $1::double precision) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM job c \
+                   WHERE c.parent_job_id = job.job_id AND c.status IN ('pending', 'running')) \
              LIMIT $2",
         )
         .bind(retention_days * 86400.0)

@@ -278,7 +278,10 @@ async fn pin_release_after_cancel_settles_step_and_siblings() -> anyhow::Result<
 
     // Only the FIRST of cancellation's two calls has run: the job row is
     // terminal, the steps are untouched (`JobRepo::cancel`, then
-    // `cancel_pending_steps`, two calls in `Settlement::cancel`).
+    // `cancel_pending_steps`, two calls in `Settlement::cancel`). Since
+    // 2026-12-09 the claim handler sees the terminal job before any pin load
+    // (`cancel_claim_of_terminal_job`); the same `release_claim` terminal
+    // branch cancels the step and its siblings (stroem-db `git_refs_test`).
     assert!(JobRepo::cancel(&fx.pool, job_id).await?);
 
     let replica = fx.second_replica().await?;

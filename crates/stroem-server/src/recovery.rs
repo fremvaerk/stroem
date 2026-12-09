@@ -186,7 +186,7 @@ async fn sweep(state: &AppState) -> Result<()> {
     // Phase 2.1: cancel the live child job of every `type: task` step that is
     // no longer `running` (a timeout above, or an earlier one whose cleanup
     // was lost).
-    cancel_orphaned_task_children(state).await;
+    cancel_orphaned_task_children(state, StalledSweepBounds::default()).await;
 
     // Phase 2.5: Fail suspended approval steps that exceeded their timeout
     let timed_out_suspended = JobStepRepo::get_timed_out_suspended_steps(&state.pool).await?;
@@ -318,10 +318,6 @@ async fn sweep(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// At most this many orphaned children are cancelled per sweep; the rest
-/// wait for the next one.
-const ORPHANED_CHILDREN_PER_SWEEP: i64 = 500;
-
 /// Phase 2.1: cancel every live `type: task` child whose parent step is no
 /// longer `running`, through the ordinary cancellation path. A step timeout
 /// (Phase 2) fails the step but leaves its child running; this phase stops
@@ -335,20 +331,25 @@ const ORPHANED_CHILDREN_PER_SWEEP: i64 = 500;
 /// handling leaves the step as it is (`Settlement::propagate` writes only a
 /// `running` step). `agent_tool` children are not listed. A failed listing is
 /// logged and the sweep continues.
-async fn cancel_orphaned_task_children(state: &AppState) {
-    let orphans = match JobRepo::list_orphaned_task_children(
-        &state.pool,
-        ORPHANED_CHILDREN_PER_SWEEP,
-    )
-    .await
-    {
+///
+/// Bounded like Phase 4.5 ([`StalledSweepBounds`]): each cancellation runs
+/// `advance`, which can wait on a cold pin, so at most `max_jobs` per sweep
+/// and no new one once `budget` is spent (the first always runs). No cursor:
+/// a cancelled child leaves the listing, so the next sweep starts with the
+/// rest.
+pub async fn cancel_orphaned_task_children(state: &AppState, bounds: StalledSweepBounds) {
+    let orphans = match JobRepo::list_orphaned_task_children(&state.pool, bounds.max_jobs).await {
         Ok(rows) => rows,
         Err(e) => {
             tracing::error!("Failed to list orphaned task children: {:#}", e);
             return;
         }
     };
-    for orphan in &orphans {
+    let started = std::time::Instant::now();
+    for (i, orphan) in orphans.iter().enumerate() {
+        if i > 0 && started.elapsed() >= bounds.budget {
+            break;
+        }
         state.background_tasks.recovery_beat.beat();
         tracing::warn!(
             "Cancelling child job {} of step '{}/{}' ({})",

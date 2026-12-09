@@ -682,3 +682,86 @@ async fn task_loop_timeout_fails_only_the_instance() -> Result<()> {
     assert_eq!(step(&app.pool, parent, "fan[1]").await?.status, "running");
     Ok(())
 }
+
+/// Phase 2.1 is bounded like Phase 4.5: each cancellation runs `advance`,
+/// which can wait on a cold pin, so no new cancellation starts once the
+/// budget is spent (the first always runs) and the rest wait for the next
+/// sweep.
+#[tokio::test]
+async fn orphan_cleanup_is_bounded_and_resumes_on_the_next_sweep() -> Result<()> {
+    let app = app().await?;
+    let mut kids = Vec::new();
+    for _ in 0..2 {
+        let parent = execute(&app, "plain").await?;
+        kids.push(children(&app.pool, parent).await?[0].job_id);
+        sqlx::query(
+            "UPDATE job_step SET status = 'failed', completed_at = NOW() \
+             WHERE job_id = $1 AND step_name = 'run'",
+        )
+        .bind(parent)
+        .execute(&app.pool)
+        .await?;
+    }
+    let cancelled = |pool: sqlx::PgPool, kids: Vec<uuid::Uuid>| async move {
+        let mut n = 0;
+        for k in kids {
+            if job(&pool, k).await?.status == "cancelled" {
+                n += 1;
+            }
+        }
+        anyhow::Ok(n)
+    };
+    let spent = stroem_server::recovery::StalledSweepBounds {
+        max_jobs: 50,
+        budget: std::time::Duration::ZERO,
+    };
+
+    stroem_server::recovery::cancel_orphaned_task_children(&app.state, spent).await;
+    assert_eq!(cancelled(app.pool.clone(), kids.clone()).await?, 1);
+    stroem_server::recovery::cancel_orphaned_task_children(&app.state, spent).await;
+    assert_eq!(cancelled(app.pool.clone(), kids.clone()).await?, 2);
+    Ok(())
+}
+
+/// A retry that committed just before a cancel leaves a `ready` row under a
+/// cancelled job until the cancel retires it (`JobRepo::cancel`, then
+/// `cancel_pending_steps`, two calls). A worker that claims the row in that
+/// window — or after a server stop between the two calls — does not run it:
+/// the claim cancels the step and its siblings and runs terminal handling.
+#[tokio::test]
+async fn claim_of_a_cancelled_jobs_retry_does_not_run_it() -> Result<()> {
+    let app = app().await?;
+    let job_id = execute(&app, "retrying-child").await?;
+    let worker = register_worker(&app.router, &["script"]).await;
+    let claimed = claim_once(&app.router, &worker).await;
+    assert_eq!(claimed["job_id"], json!(job_id.to_string()), "{claimed}");
+    let (st, body) = worker_req(
+        &app.router,
+        "POST",
+        &format!("/worker/jobs/{job_id}/steps/work/complete"),
+        Some(json!({"exit_code": 1, "error": "boom"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let work = step(&app.pool, job_id, "work").await?;
+    assert_eq!((work.status.as_str(), work.retry_attempt), ("ready", 1));
+    sqlx::query("UPDATE job_step SET retry_at = NULL WHERE job_id = $1")
+        .bind(job_id)
+        .execute(&app.pool)
+        .await?;
+
+    // Only the first of the cancel's two writes.
+    assert!(JobRepo::cancel(&app.pool, job_id).await?);
+    let claimed = claim_once(&app.router, &worker).await;
+    assert!(claimed["job_id"].is_null(), "{claimed}");
+
+    assert_eq!(step(&app.pool, job_id, "work").await?.status, "cancelled");
+    assert_eq!(job(&app.pool, job_id).await?.status, "cancelled");
+    let handled: bool =
+        sqlx::query_scalar("SELECT metrics_recorded_at IS NOT NULL FROM job WHERE job_id = $1")
+            .bind(job_id)
+            .fetch_one(&app.pool)
+            .await?;
+    assert!(handled, "terminal handling ran");
+    Ok(())
+}
