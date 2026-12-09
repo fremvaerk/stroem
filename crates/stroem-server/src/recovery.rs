@@ -358,15 +358,8 @@ pub async fn cancel_orphaned_task_children(state: &AppState, bounds: StalledSwee
             orphan.parent_step_name,
             orphan.parent_step_status
         );
-        state
-            .append_server_log(
-                orphan.child_job_id,
-                &format!(
-                    "[recovery] Parent step '{}' of job {} is {}, cancelling this job",
-                    orphan.parent_step_name, orphan.parent_job_id, orphan.parent_step_status
-                ),
-            )
-            .await;
+        // Tracing only, never the child's job log: the child can finish and
+        // archive its log after the listing, and a late line would reopen it.
         if let Err(e) = state.settlement().cancel(orphan.child_job_id).await {
             tracing::error!(
                 "Failed to cancel orphaned child job {}: {:#}",

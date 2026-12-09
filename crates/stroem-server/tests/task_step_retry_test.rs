@@ -537,8 +537,6 @@ async fn later_sweep_cancels_child_of_a_failed_task_step() -> Result<()> {
         ("failed", Some("Step timed out"))
     );
     assert_eq!(job(&app.pool, parent).await?.status, "failed");
-    let log = job_log_text(&app.pool, &app.state, child).await;
-    assert!(log.contains("[recovery]"), "{log}");
     Ok(())
 }
 
