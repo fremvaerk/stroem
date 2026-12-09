@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use stroem_common::models::job::ActionType;
 use stroem_runner::traits::RunInputs;
 use stroem_runner::{LogCallback, LogLine, RunConfig, RunResult, Runner, RunnerMode, ShellRunner};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClaimedStep, ServerClient};
+use crate::state_lines::SharedStateLines;
 
 /// Returns true if this step's action type runs user code that may write to
 /// `/artifacts`. False for `agent`, `approval`, and `task` — those don't shell
@@ -132,6 +133,8 @@ impl StepExecutor {
     /// When `None` (e.g. agent/approval/task steps), no `ARTIFACTS_DIR` env var is exported and no
     /// artifact mount is configured. The caller owns the tempdir's lifetime so it survives the
     /// post-execution scan/upload phase.
+    /// `state_lines` receives every log line when it arrives, so the caller gets the step's
+    /// `STATE:` / `GLOBAL_STATE:` stdout lines even after the log pusher drained `log_buffer`.
     #[allow(clippy::too_many_arguments)]
     // `skip_all`: the full `ClaimedStep` must never be a span field — its spec/input
     // carry rendered secrets (they are `Secret`-wrapped, but keep logs lean too).
@@ -149,6 +152,7 @@ impl StepExecutor {
         global_state_out_dir: Option<&str>,
         artifacts_out_dir: Option<&str>,
         log_buffer: Arc<Mutex<Vec<serde_json::Value>>>,
+        state_lines: SharedStateLines,
         cancel_token: CancellationToken,
         client: &ServerClient,
     ) -> Result<RunResult> {
@@ -302,9 +306,13 @@ impl StepExecutor {
             (Some(emit_tx), Some(handle))
         };
 
-        // Create log callback that pushes to log buffer, intercepting OUTPUT lines for
-        // event source steps.
+        // Create log callback that records state lines, pushes to log buffer and
+        // intercepts OUTPUT lines for event source steps.
         let log_callback: LogCallback = Box::new(move |line: LogLine| {
+            state_lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .observe(&line.stream, &line.line);
             if let Ok(mut buffer) = log_buffer.lock() {
                 buffer.push(serde_json::json!({
                     "stream": line.stream,
@@ -953,6 +961,7 @@ mod tests {
                 None,
                 None,
                 log_buffer.clone(),
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )
@@ -992,6 +1001,7 @@ mod tests {
                 None,
                 None,
                 log_buffer,
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )
@@ -1024,6 +1034,7 @@ mod tests {
                 None,
                 None,
                 log_buffer.clone(),
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )
@@ -1062,6 +1073,7 @@ mod tests {
                 None,
                 None,
                 log_buffer.clone(),
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )

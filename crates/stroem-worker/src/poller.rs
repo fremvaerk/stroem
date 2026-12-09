@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
@@ -9,6 +9,7 @@ use uuid::Uuid;
 use crate::client::ServerClient;
 use crate::config::WorkerConfig;
 use crate::executor::StepExecutor;
+use crate::state_lines::{SharedStateLines, StateLines};
 use crate::workspace_cache::WorkspaceCache;
 
 /// How long to wait for in-flight steps to finish on shutdown before giving up.
@@ -97,32 +98,6 @@ async fn dir_has_content(dir: &std::path::Path) -> anyhow::Result<bool> {
         .with_context(|| format!("next_entry in {}", dir.display()))?
         .is_some();
     Ok(has)
-}
-
-/// Shallow-merge parsed JSON entries into a single `serde_json::Map`.
-///
-/// Each entry should be a JSON object. Top-level keys from later entries
-/// overwrite earlier ones (last writer wins). Non-object entries are skipped.
-/// Returns `None` if the input is empty or no entries are objects.
-fn merge_state_entries(
-    entries: &[serde_json::Value],
-) -> Option<serde_json::Map<String, serde_json::Value>> {
-    if entries.is_empty() {
-        return None;
-    }
-    let mut merged = serde_json::Map::new();
-    for val in entries {
-        if let Some(obj) = val.as_object() {
-            for (k, v) in obj {
-                merged.insert(k.clone(), v.clone());
-            }
-        }
-    }
-    if merged.is_empty() {
-        None
-    } else {
-        Some(merged)
-    }
 }
 
 /// Scan `dir` for files written by the step, sniff each one's MIME type, and
@@ -460,8 +435,11 @@ pub(crate) async fn execute_claimed_step(
         return;
     }
 
-    // Execute step with log buffering
+    // Execute step with log buffering. The log pusher below drains
+    // `log_buffer`, so `STATE:` / `GLOBAL_STATE:` lines are collected apart,
+    // as the runner produces them (`state_lines`).
     let log_buffer = Arc::new(Mutex::new(Vec::new()));
+    let state_lines: SharedStateLines = Arc::default();
 
     // Spawn log pusher (flushes buffer every 1s)
     let log_cancel = CancellationToken::new();
@@ -660,6 +638,7 @@ pub(crate) async fn execute_claimed_step(
     let inner_step = step.clone();
     let inner_ws = ws_dir_str.clone();
     let inner_buffer = log_buffer.clone();
+    let inner_state_lines = state_lines.clone();
     let inner_cancel = step_cancel.clone();
     let inner_client = client.clone();
     let inner_state_dir = state_dir_str.clone();
@@ -678,6 +657,7 @@ pub(crate) async fn execute_claimed_step(
                 inner_global_state_out_dir.as_deref(),
                 inner_artifacts_out_dir.as_deref(),
                 inner_buffer,
+                inner_state_lines,
                 inner_cancel,
                 &inner_client,
             )
@@ -740,33 +720,6 @@ pub(crate) async fn execute_claimed_step(
     // Wait for log pusher to finish (timeout prevents hanging if something goes wrong)
     let _ = tokio::time::timeout(Duration::from_secs(5), log_handle).await;
 
-    // ── Collect STATE: and GLOBAL_STATE: lines BEFORE draining the log buffer ──
-    // The drain below empties the buffer, so we must extract entries first.
-    // Both collections are gathered in a single lock acquisition.
-    let (state_entries, global_state_entries): (Vec<serde_json::Value>, Vec<serde_json::Value>) = {
-        match log_buffer.lock() {
-            Ok(buffer) => {
-                let mut state = Vec::new();
-                let mut global = Vec::new();
-                for entry in buffer.iter() {
-                    if entry.get("stream").and_then(|s| s.as_str()) != Some("stdout") {
-                        continue;
-                    }
-                    if let Some(line) = entry.get("line").and_then(|l| l.as_str()) {
-                        if let Some(v) = stroem_runner::parse_state_line(line) {
-                            state.push(v);
-                        }
-                        if let Some(v) = stroem_runner::parse_global_state_line(line) {
-                            global.push(v);
-                        }
-                    }
-                }
-                (state, global)
-            }
-            Err(_) => (vec![], vec![]),
-        }
-    };
-
     // Push any lines that accumulated between the last flush and shutdown
     let remaining = drain_log_buffer(&log_buffer);
     if !remaining.is_empty() {
@@ -780,10 +733,14 @@ pub(crate) async fn execute_claimed_step(
 
     // ── Upload new state if /state-out has content ───────────────────────────
     if result.is_ok() {
+        // Every runner joins its log readers before it returns (kube: a 10 s
+        // drain), so the collector holds every state line the step printed.
+        let collected: StateLines =
+            std::mem::take(&mut *state_lines.lock().unwrap_or_else(PoisonError::into_inner));
         if let Some(ref sod) = state_out_dir_path {
-            if let Some(merged) = merge_state_entries(&state_entries) {
+            if let Some(merged) = collected.state() {
                 let state_json_path = sod.join("state.json");
-                match serde_json::to_vec_pretty(&serde_json::Value::Object(merged)) {
+                match serde_json::to_vec_pretty(merged) {
                     Ok(json_bytes) => {
                         if let Err(e) = std::fs::write(&state_json_path, json_bytes) {
                             tracing::warn!("Failed to write state.json: {:#}", e);
@@ -828,9 +785,9 @@ pub(crate) async fn execute_claimed_step(
 
         // ── Upload global state if /global-state-out has content ─────────────
         if let Some(ref gsod) = global_state_out_dir_path {
-            if let Some(merged) = merge_state_entries(&global_state_entries) {
+            if let Some(merged) = collected.global_state() {
                 let state_json_path = gsod.join("state.json");
-                match serde_json::to_vec_pretty(&serde_json::Value::Object(merged)) {
+                match serde_json::to_vec_pretty(merged) {
                     Ok(json_bytes) => {
                         if let Err(e) = std::fs::write(&state_json_path, json_bytes) {
                             tracing::warn!("Failed to write global state.json: {:#}", e);
@@ -1473,69 +1430,6 @@ mod tests {
         assert!(tarball.len() >= 2);
         assert_eq!(tarball[0], 0x1f);
         assert_eq!(tarball[1], 0x8b);
-    }
-
-    // --- merge_state_entries tests ---
-
-    #[test]
-    fn test_merge_state_entries_empty_returns_none() {
-        assert!(merge_state_entries(&[]).is_none());
-    }
-
-    #[test]
-    fn test_merge_state_entries_single_object() {
-        let entries = vec![serde_json::json!({"cursor": "abc", "count": 42})];
-        let merged = merge_state_entries(&entries).unwrap();
-        assert_eq!(merged["cursor"], "abc");
-        assert_eq!(merged["count"], 42);
-        assert_eq!(merged.len(), 2);
-    }
-
-    #[test]
-    fn test_merge_state_entries_multiple_distinct_keys() {
-        let entries = vec![
-            serde_json::json!({"cursor": "abc"}),
-            serde_json::json!({"count": 42}),
-            serde_json::json!({"last_run": "2026-01-01"}),
-        ];
-        let merged = merge_state_entries(&entries).unwrap();
-        assert_eq!(merged["cursor"], "abc");
-        assert_eq!(merged["count"], 42);
-        assert_eq!(merged["last_run"], "2026-01-01");
-        assert_eq!(merged.len(), 3);
-    }
-
-    #[test]
-    fn test_merge_state_entries_last_writer_wins() {
-        let entries = vec![
-            serde_json::json!({"cursor": "first", "shared": "old"}),
-            serde_json::json!({"cursor": "second"}),
-            serde_json::json!({"cursor": "final", "shared": "new"}),
-        ];
-        let merged = merge_state_entries(&entries).unwrap();
-        assert_eq!(merged["cursor"], "final");
-        assert_eq!(merged["shared"], "new");
-    }
-
-    #[test]
-    fn test_merge_state_entries_non_objects_skipped() {
-        let entries = vec![
-            serde_json::json!({"key": "value"}),
-            serde_json::json!([1, 2, 3]),       // array — skipped
-            serde_json::json!("just a string"), // string — skipped
-            serde_json::json!(42),              // number — skipped
-            serde_json::json!({"other": true}),
-        ];
-        let merged = merge_state_entries(&entries).unwrap();
-        assert_eq!(merged["key"], "value");
-        assert_eq!(merged["other"], true);
-        assert_eq!(merged.len(), 2);
-    }
-
-    #[test]
-    fn test_merge_state_entries_all_non_objects_returns_none() {
-        let entries = vec![serde_json::json!([1, 2]), serde_json::json!("string")];
-        assert!(merge_state_entries(&entries).is_none());
     }
 
     // --- compute_poll_backoff tests ---
@@ -2881,6 +2775,173 @@ mod tests {
                 !wrapper.exists(),
                 "the private wrapper is removed after the step"
             );
+        }
+
+        // --- STATE: / GLOBAL_STATE: lines across log-pusher flushes ---
+
+        async fn mount_state_uploads(mock_server: &MockServer) {
+            for prefix in ["state", "global-state"] {
+                Mock::given(method("POST"))
+                    .and(path_regex(format!(r"^/worker/{prefix}/.+")))
+                    .respond_with(ResponseTemplate::new(200))
+                    .mount(mock_server)
+                    .await;
+            }
+        }
+
+        /// The parsed `state.json` of the one upload under `/worker/{kind}/`,
+        /// or `None` when the worker uploaded nothing there.
+        async fn uploaded_state_json(
+            mock_server: &MockServer,
+            kind: &str,
+        ) -> Option<serde_json::Value> {
+            let prefix = format!("/worker/{kind}/");
+            let uploads: Vec<_> = mock_server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path().starts_with(&prefix))
+                .collect();
+            assert!(uploads.len() <= 1, "one {kind} upload at most");
+            let upload = uploads.into_iter().next()?;
+            assert_eq!(
+                upload.url.query(),
+                Some("has_json=true"),
+                "{kind} upload flags its state.json"
+            );
+            let dir = tempfile::tempdir().unwrap();
+            extract_state_tarball(&upload.body, dir.path()).unwrap();
+            let bytes = std::fs::read(dir.path().join("state.json")).unwrap();
+            Some(serde_json::from_slice(&bytes).unwrap())
+        }
+
+        /// The index of the `/logs` push that carried `line`.
+        async fn log_batch_of(mock_server: &MockServer, line: &str) -> usize {
+            let pushes: Vec<_> = mock_server
+                .received_requests()
+                .await
+                .unwrap()
+                .into_iter()
+                .filter(|r| r.method.as_str() == "POST" && r.url.path().ends_with("/logs"))
+                .collect();
+            pushes
+                .iter()
+                .position(|r| {
+                    let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+                    body["lines"]
+                        .as_array()
+                        .unwrap()
+                        .iter()
+                        .any(|l| l["line"] == line)
+                })
+                .unwrap_or_else(|| panic!("no log push carried {line:?}"))
+        }
+
+        async fn run_state_step(mock_server: &MockServer, script: &str) {
+            mount_workspace(mock_server).await;
+            mount_common_mocks(mock_server).await;
+            mount_state_uploads(mock_server).await;
+            let client = Arc::new(ServerClient::new(
+                &mock_server.uri(),
+                "test-token",
+                Some(5),
+                Some(30),
+            ));
+            let temp_dir = tempfile::tempdir().unwrap();
+            let ws_cache = Arc::new(WorkspaceCache::new(temp_dir.path().to_str().unwrap(), None));
+            execute_claimed_step(
+                client,
+                Arc::new(StepExecutor::new()),
+                ws_cache,
+                make_step(Uuid::new_v4(), script),
+                Uuid::new_v4(),
+                #[cfg(feature = "agent")]
+                None,
+            )
+            .await;
+            let completes = complete_bodies(mock_server).await;
+            assert_eq!(completes.len(), 1);
+            assert_eq!(completes[0]["exit_code"], 0, "{:?}", completes[0]);
+        }
+
+        /// Regression: the log pusher drains the shared buffer every second, so
+        /// a state line printed before the last flush used to be gone when the
+        /// worker scanned the buffer after the step.
+        #[tokio::test]
+        async fn state_lines_printed_before_a_log_flush_are_kept() {
+            let mock_server = MockServer::start().await;
+            run_state_step(
+                &mock_server,
+                "echo 'STATE: {\"early\": 1}'\n\
+                 echo 'GLOBAL_STATE: {\"g_early\": 1}'\n\
+                 sleep 2\n\
+                 echo 'state-step-done'\n",
+            )
+            .await;
+
+            // Precondition: a flush happened between the state lines and the end.
+            assert!(
+                log_batch_of(&mock_server, r#"STATE: {"early": 1}"#).await
+                    < log_batch_of(&mock_server, "state-step-done").await,
+                "the state line and the last line went out in different pushes"
+            );
+            assert_eq!(
+                uploaded_state_json(&mock_server, "state").await,
+                Some(serde_json::json!({"early": 1})),
+                "task state keeps the early STATE: line"
+            );
+            assert_eq!(
+                uploaded_state_json(&mock_server, "global-state").await,
+                Some(serde_json::json!({"g_early": 1})),
+                "global state keeps the early GLOBAL_STATE: line"
+            );
+        }
+
+        /// Early and late lines merge in arrival order (last writer wins on a
+        /// shared key), stderr lines are not state, and every line still goes
+        /// to the job log.
+        #[tokio::test]
+        async fn state_lines_merge_in_order_across_log_flushes() {
+            let mock_server = MockServer::start().await;
+            run_state_step(
+                &mock_server,
+                "echo 'STATE: {\"shared\": \"early\", \"a\": 1}'\n\
+                 echo 'GLOBAL_STATE: {\"g_shared\": \"early\", \"ga\": 1}'\n\
+                 echo 'STATE: {\"from_stderr\": 1}' >&2\n\
+                 echo 'GLOBAL_STATE: {\"g_from_stderr\": 1}' >&2\n\
+                 sleep 2\n\
+                 echo 'STATE: {\"shared\": \"late\", \"b\": 2}'\n\
+                 echo 'GLOBAL_STATE: {\"g_shared\": \"late\", \"gb\": 2}'\n",
+            )
+            .await;
+
+            assert!(
+                log_batch_of(&mock_server, r#"STATE: {"shared": "early", "a": 1}"#).await
+                    < log_batch_of(&mock_server, r#"STATE: {"shared": "late", "b": 2}"#).await,
+                "the early and the late state lines went out in different pushes"
+            );
+            assert_eq!(
+                uploaded_state_json(&mock_server, "state").await,
+                Some(serde_json::json!({"shared": "late", "a": 1, "b": 2}))
+            );
+            assert_eq!(
+                uploaded_state_json(&mock_server, "global-state").await,
+                Some(serde_json::json!({"g_shared": "late", "ga": 1, "gb": 2}))
+            );
+            let lines = pushed_lines(&mock_server).await;
+            for line in [
+                r#"STATE: {"shared": "early", "a": 1}"#,
+                r#"GLOBAL_STATE: {"g_shared": "early", "ga": 1}"#,
+                r#"STATE: {"from_stderr": 1}"#,
+                r#"STATE: {"shared": "late", "b": 2}"#,
+                r#"GLOBAL_STATE: {"g_shared": "late", "gb": 2}"#,
+            ] {
+                assert!(
+                    lines.iter().any(|l| l == line),
+                    "{line:?} is in the job log"
+                );
+            }
         }
     }
 }
