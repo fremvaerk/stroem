@@ -942,6 +942,10 @@ impl JobStepRepo {
     /// Record a step failure and decide its retry in ONE transaction, so a row
     /// that will be retried is never observable as `failed`.
     ///
+    /// Never retries a `type: task` step, a `for_each` placeholder, or a step
+    /// of a job that is no longer `pending`/`running`: those fail with
+    /// `Failed { max: None }`, whatever budget the row carries.
+    ///
     /// * `expected` — when non-empty, the row must currently be in one of these
     ///   statuses or nothing is written (`NotApplied`). Approval rejection passes
     ///   `[Suspended]`; every other caller passes `[]`.
@@ -965,6 +969,18 @@ impl JobStepRepo {
         expected_claim: Option<ClaimIdentity>,
     ) -> Result<FailOutcome> {
         let mut tx = pool.begin().await.context("begin fail_or_retry")?;
+
+        // The job row `FOR SHARE` first (the lock order of `release_claim`):
+        // it serialises with `JobRepo::cancel`, so a cancellation either
+        // commits before this read (no retry below) or waits until the reset
+        // committed (and its sibling sweep then cancels the `ready` row).
+        let job_status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM job WHERE job_id = $1 FOR SHARE")
+                .bind(job_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .context("lock job row for fail_or_retry")?;
+        let job_live = matches!(job_status.as_deref(), Some("pending" | "running"));
 
         let row = sqlx::query_as::<_, JobStepRow>(concat!(
             "SELECT ",
@@ -1000,11 +1016,15 @@ impl JobStepRepo {
             }
         }
 
-        // `retry:` has no effect on a `type: task` step: its row may carry a
-        // budget (`build_step` persists step- or action-level `retry:`), but a
-        // reset to `ready` would dispatch a second child while the first one
-        // still runs. Treated as "no retry configured", so no `[retry]` line.
-        let max_retries = if row.action_type == "task" {
+        // Treated as "no retry configured" (no `[retry]` line either):
+        // * a `type: task` step — `retry:` has no effect on it; a row created
+        //   before 2026-12-09 may still carry a budget, and a reset to `ready`
+        //   would dispatch a second child while the first one still runs;
+        // * a `for_each` placeholder — it has no execution of its own; its
+        //   instances carry the budget and retry themselves;
+        // * a step of a job that is no longer live — the kill report of a
+        //   cancelled job's step must not put it back to `ready`.
+        let max_retries = if row.action_type == "task" || row.for_each_expr.is_some() || !job_live {
             None
         } else {
             row.max_retries
@@ -1659,11 +1679,14 @@ impl JobStepRepo {
         Ok(rows)
     }
 
-    /// Return running steps whose `timeout_secs` deadline has elapsed.
+    /// Return running steps whose `timeout_secs` deadline has elapsed. A
+    /// `for_each` placeholder is never listed: a `for_each` step's timeout
+    /// applies to each instance, and the placeholder runs for the whole loop.
     pub async fn get_timed_out_steps(pool: &PgPool) -> Result<Vec<StaleStepInfo>> {
         let rows = sqlx::query_as::<_, StaleStepInfo>(
             "SELECT job_id, step_name, worker_id, started_at FROM job_step \
              WHERE status = 'running' AND timeout_secs IS NOT NULL \
+               AND for_each_expr IS NULL \
                AND started_at + make_interval(secs => timeout_secs::double precision) < NOW()",
         )
         .fetch_all(pool)

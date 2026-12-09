@@ -181,11 +181,12 @@ async fn sweep(state: &AppState) -> Result<()> {
                 )
                 .await;
         }
-
-        // Also after an error above: the failure may have been written
-        // before a later part of the call failed.
-        cancel_children_of_timed_out_step(state, step_info.job_id, &step_info.step_name).await;
     }
+
+    // Phase 2.1: cancel the live child job of every `type: task` step that is
+    // no longer `running` (a timeout above, or an earlier one whose cleanup
+    // was lost).
+    cancel_orphaned_task_children(state).await;
 
     // Phase 2.5: Fail suspended approval steps that exceeded their timeout
     let timed_out_suspended = JobStepRepo::get_timed_out_suspended_steps(&state.pool).await?;
@@ -317,68 +318,58 @@ async fn sweep(state: &AppState) -> Result<()> {
     Ok(())
 }
 
-/// Phase 2, for a `type: task` step: once the timeout has taken the step out
-/// of `running`, cancel its live child job (`source_type = 'task'`, the
-/// step's `parent_step_name`) through the ordinary cancellation path. The
-/// failure is written FIRST: a child cancelled while the step is still
-/// `running` would settle the step `cancelled` through propagation, and the
-/// timeout would no longer apply. After it, the child's own terminal handling
-/// leaves the step alone (`Settlement::propagate` writes only a `running`
-/// step). A step still `running` (the failure was not applied: the child
-/// settled it first, or the write failed and the next sweep retries) is left
-/// alone. `agent_tool` children of a timed-out agent step are not touched.
-async fn cancel_children_of_timed_out_step(state: &AppState, job_id: uuid::Uuid, step_name: &str) {
-    match JobStepRepo::get_step(&state.pool, job_id, step_name).await {
-        Ok(Some(step)) if step.action_type == "task" && step.status != "running" => {}
-        Ok(_) => return,
-        Err(e) => {
-            tracing::error!(
-                "Failed to read timed-out step '{}/{}': {:#}",
-                job_id,
-                step_name,
-                e
-            );
-            return;
-        }
-    }
-    let children = match JobRepo::get_child_jobs(&state.pool, job_id).await {
+/// At most this many orphaned children are cancelled per sweep; the rest
+/// wait for the next one.
+const ORPHANED_CHILDREN_PER_SWEEP: i64 = 500;
+
+/// Phase 2.1: cancel every live `type: task` child whose parent step is no
+/// longer `running`, through the ordinary cancellation path. A step timeout
+/// (Phase 2) fails the step but leaves its child running; this phase stops
+/// it. It is a phase of its own, not part of the timeout, so a cleanup lost
+/// to a leader restart or a failed call is done by the next sweep, and so is
+/// a child that dispatch inserted after the timeout had failed its step.
+///
+/// Order: the step is failed FIRST (Phase 2). A child cancelled while its
+/// step is still `running` settles the step `cancelled` through propagation,
+/// and the timeout would no longer apply. After it, the child's own terminal
+/// handling leaves the step as it is (`Settlement::propagate` writes only a
+/// `running` step). `agent_tool` children are not listed. A failed listing is
+/// logged and the sweep continues.
+async fn cancel_orphaned_task_children(state: &AppState) {
+    let orphans = match JobRepo::list_orphaned_task_children(
+        &state.pool,
+        ORPHANED_CHILDREN_PER_SWEEP,
+    )
+    .await
+    {
         Ok(rows) => rows,
         Err(e) => {
-            tracing::error!(
-                "Failed to list child jobs of timed-out step '{}/{}': {:#}",
-                job_id,
-                step_name,
-                e
-            );
+            tracing::error!("Failed to list orphaned task children: {:#}", e);
             return;
         }
     };
-    for child in children
-        .iter()
-        .filter(|c| c.source_type == "task" && c.parent_step_name.as_deref() == Some(step_name))
-    {
+    for orphan in &orphans {
         state.background_tasks.recovery_beat.beat();
         tracing::warn!(
-            "Cancelling child job {} of timed-out step '{}/{}'",
-            child.job_id,
-            job_id,
-            step_name
+            "Cancelling child job {} of step '{}/{}' ({})",
+            orphan.child_job_id,
+            orphan.parent_job_id,
+            orphan.parent_step_name,
+            orphan.parent_step_status
         );
         state
             .append_server_log(
-                child.job_id,
+                orphan.child_job_id,
                 &format!(
-                    "[recovery] Parent step '{}' of job {} timed out, cancelling this job",
-                    step_name, job_id
+                    "[recovery] Parent step '{}' of job {} is {}, cancelling this job",
+                    orphan.parent_step_name, orphan.parent_job_id, orphan.parent_step_status
                 ),
             )
             .await;
-        if let Err(e) = state.settlement().cancel(child.job_id).await {
+        if let Err(e) = state.settlement().cancel(orphan.child_job_id).await {
             tracing::error!(
-                "Failed to cancel child job {} of timed-out step '{}/{}': {:#}",
-                child.job_id,
-                job_id,
-                step_name,
+                "Failed to cancel orphaned child job {}: {:#}",
+                orphan.child_job_id,
                 e
             );
         }

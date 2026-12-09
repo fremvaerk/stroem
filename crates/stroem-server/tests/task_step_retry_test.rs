@@ -45,6 +45,15 @@ actions:
   run-failing-child:
     type: task
     task: failing-child
+  work-retrying:
+    type: script
+    script: "echo hi"
+    retry:
+      max_attempts: 3
+      delay: 1s
+  run-retrying-child:
+    type: task
+    task: retrying-child
 
 tasks:
   child:
@@ -55,6 +64,10 @@ tasks:
     flow:
       boom:
         action: fail
+  retrying-child:
+    flow:
+      work:
+        action: work-retrying
 
   # Step-level retry on a `type: task` step that times out.
   step-retry-timeout:
@@ -99,6 +112,33 @@ tasks:
     flow:
       run:
         action: run-failing-child
+        retry:
+          max_attempts: 3
+          delay: 1s
+
+  # The child's own step has a retry budget; the parent step times out.
+  retrying-child-timeout:
+    flow:
+      run:
+        action: run-retrying-child
+        timeout: 1m
+
+  # A sequential for_each with a per-step timeout shorter than the loop.
+  seq-loop-timeout:
+    flow:
+      fan:
+        action: work
+        for_each: [1, 2, 3]
+        sequential: true
+        timeout: 1m
+
+  # A for_each over a `type: task` action, with retry and timeout.
+  task-loop-timeout:
+    flow:
+      fan:
+        action: run-child
+        for_each: [1, 2]
+        timeout: 1m
         retry:
           max_attempts: 3
           delay: 1s
@@ -254,11 +294,19 @@ async fn timeout_never_retries_task_step(task: &str) -> Result<()> {
     let parent = execute(&app, task).await?;
     let run = step(&app.pool, parent, "run").await?;
     assert_eq!(run.status, "running", "the task step is dispatched");
-    assert!(run.max_retries.is_some(), "the retry budget is persisted");
+    assert!(
+        run.max_retries.is_none(),
+        "a new type: task row carries no retry budget"
+    );
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 1, "one child at dispatch");
     assert_eq!(kids[0].status, "pending");
 
+    // A row created by a pre-fix replica still carries the budget.
+    sqlx::query("UPDATE job_step SET max_retries = 2 WHERE job_id = $1 AND step_name = 'run'")
+        .bind(parent)
+        .execute(&app.pool)
+        .await?;
     backdate_start(&app.pool, parent, "run").await?;
     stroem_server::recovery::sweep_once(&app.state).await?;
     let after_sweep = snapshot(&app.pool, parent).await?;
@@ -460,5 +508,177 @@ async fn step_retry_on_task_step_is_not_taken_when_child_fails() -> Result<()> {
     assert_eq!((run.status.as_str(), run.retry_attempt), ("failed", 0));
     assert_eq!(children(&app.pool, parent).await?.len(), 1);
     assert_eq!(job(&app.pool, parent).await?.status, "failed");
+    Ok(())
+}
+
+/// A live child whose parent step already left `running` without its child
+/// being cancelled (the leader restarted after the timeout committed, or the
+/// child was inserted after the timeout failed its step) is cancelled by a
+/// later sweep.
+#[tokio::test]
+async fn later_sweep_cancels_child_of_a_failed_task_step() -> Result<()> {
+    let app = app().await?;
+    let parent = execute(&app, "plain").await?;
+    let child = children(&app.pool, parent).await?[0].job_id;
+    sqlx::query(
+        "UPDATE job_step SET status = 'failed', error_message = 'Step timed out', \
+         completed_at = NOW() WHERE job_id = $1 AND step_name = 'run'",
+    )
+    .bind(parent)
+    .execute(&app.pool)
+    .await?;
+
+    stroem_server::recovery::sweep_once(&app.state).await?;
+
+    assert_eq!(job(&app.pool, child).await?.status, "cancelled");
+    let run = step(&app.pool, parent, "run").await?;
+    assert_eq!(
+        (run.status.as_str(), run.error_message.as_deref()),
+        ("failed", Some("Step timed out"))
+    );
+    assert_eq!(job(&app.pool, parent).await?.status, "failed");
+    let log = job_log_text(&app.pool, &app.state, child).await;
+    assert!(log.contains("[recovery]"), "{log}");
+    Ok(())
+}
+
+/// The kill report of a cancelled child's running step does not retry the
+/// step, although it has a retry budget: no worker runs it again.
+#[tokio::test]
+async fn cancelled_child_step_with_retry_is_not_retried() -> Result<()> {
+    let app = app().await?;
+    let parent = execute(&app, "retrying-child-timeout").await?;
+    let child = children(&app.pool, parent).await?[0].job_id;
+    let worker = register_worker(&app.router, &["script"]).await;
+    let claimed = claim_once(&app.router, &worker).await;
+    assert_eq!(claimed["job_id"], json!(child.to_string()), "{claimed}");
+
+    backdate_start(&app.pool, parent, "run").await?;
+    stroem_server::recovery::sweep_once(&app.state).await?;
+    assert_eq!(job(&app.pool, child).await?.status, "cancelled");
+
+    let (st, body) = worker_req(
+        &app.router,
+        "POST",
+        &format!("/worker/jobs/{child}/steps/work/complete"),
+        Some(json!({"exit_code": -1, "error": "Process killed (job cancelled)"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let work = step(&app.pool, child, "work").await?;
+    assert_eq!(
+        (work.status.as_str(), work.retry_attempt),
+        ("failed", 0),
+        "the kill of a cancelled job's step is not retried"
+    );
+    assert_eq!(job(&app.pool, child).await?.status, "cancelled");
+    assert_eq!(step(&app.pool, parent, "run").await?.status, "failed");
+    Ok(())
+}
+
+/// The same for a job a user cancels directly.
+#[tokio::test]
+async fn user_cancel_of_job_with_retryable_running_step_does_not_retry() -> Result<()> {
+    let app = app().await?;
+    let job_id = execute(&app, "retrying-child").await?;
+    let worker = register_worker(&app.router, &["script"]).await;
+    let claimed = claim_once(&app.router, &worker).await;
+    assert_eq!(claimed["job_id"], json!(job_id.to_string()), "{claimed}");
+
+    let (st, body) = crate::common::pinned::api_req(
+        &app.router,
+        "POST",
+        &format!("/api/jobs/{job_id}/cancel"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    let (st, body) = worker_req(
+        &app.router,
+        "POST",
+        &format!("/worker/jobs/{job_id}/steps/work/complete"),
+        Some(json!({"exit_code": -1, "error": "Process killed (job cancelled)"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+
+    let work = step(&app.pool, job_id, "work").await?;
+    assert_eq!((work.status.as_str(), work.retry_attempt), ("failed", 0));
+    assert_eq!(job(&app.pool, job_id).await?.status, "cancelled");
+    Ok(())
+}
+
+/// A `for_each` step's `timeout` applies to each instance, not to the whole
+/// loop: a sequential loop that runs longer than the timeout is not failed
+/// through its placeholder, and it settles.
+#[tokio::test]
+async fn for_each_timeout_applies_per_instance_not_to_the_loop() -> Result<()> {
+    let app = app().await?;
+    let job_id = execute(&app, "seq-loop-timeout").await?;
+    let worker = register_worker(&app.router, &["script"]).await;
+    let done = json!({"exit_code": 0});
+    claim_and_report(&app, &worker, job_id, "fan[0]", done.clone()).await;
+    let claimed = claim_once(&app.router, &worker).await;
+    assert_eq!(claimed["step_name"], json!("fan[1]"), "{claimed}");
+
+    backdate_start(&app.pool, job_id, "fan").await?;
+    stroem_server::recovery::sweep_once(&app.state).await?;
+    assert_eq!(
+        step(&app.pool, job_id, "fan").await?.status,
+        "running",
+        "the placeholder does not time out"
+    );
+
+    let (st, body) = worker_req(
+        &app.router,
+        "POST",
+        &format!("/worker/jobs/{job_id}/steps/fan[1]/complete"),
+        Some(done.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    claim_and_report(&app, &worker, job_id, "fan[2]", done).await;
+
+    assert_eq!(step(&app.pool, job_id, "fan").await?.status, "completed");
+    assert_eq!(job(&app.pool, job_id).await?.status, "completed");
+    Ok(())
+}
+
+/// A `for_each` over a `type: task` action: the placeholder neither times
+/// out nor retries (no child of its own); a timed-out instance fails without
+/// a retry and its child is cancelled, the other instance runs on.
+#[tokio::test]
+async fn task_loop_timeout_fails_only_the_instance() -> Result<()> {
+    let app = app().await?;
+    let parent = execute(&app, "task-loop-timeout").await?;
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "one child per instance");
+
+    backdate_start(&app.pool, parent, "fan").await?;
+    stroem_server::recovery::sweep_once(&app.state).await?;
+    app.state.settlement().advance(parent).await?;
+    assert_eq!(step(&app.pool, parent, "fan").await?.status, "running");
+    assert_eq!(children(&app.pool, parent).await?.len(), 2);
+
+    backdate_start(&app.pool, parent, "fan[0]").await?;
+    stroem_server::recovery::sweep_once(&app.state).await?;
+    app.state.settlement().advance(parent).await?;
+
+    let fan0 = step(&app.pool, parent, "fan[0]").await?;
+    assert_eq!((fan0.status.as_str(), fan0.retry_attempt), ("failed", 0));
+    let kids = children(&app.pool, parent).await?;
+    assert_eq!(kids.len(), 2, "no retry child");
+    let by_step = |name: &str| {
+        kids.iter()
+            .find(|c| c.parent_step_name.as_deref() == Some(name))
+            .unwrap_or_else(|| panic!("child of {name}"))
+            .status
+            .clone()
+    };
+    assert_eq!(by_step("fan[0]"), "cancelled");
+    assert_eq!(by_step("fan[1]"), "pending");
+    assert_eq!(step(&app.pool, parent, "fan[1]").await?.status, "running");
     Ok(())
 }

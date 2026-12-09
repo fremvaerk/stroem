@@ -156,6 +156,16 @@ pub struct StalledPinnedJob {
     pub revision: Option<String>,
 }
 
+/// A live `type: task` child whose parent step is no longer `running`
+/// ([`JobRepo::list_orphaned_task_children`]).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OrphanedTaskChild {
+    pub child_job_id: Uuid,
+    pub parent_job_id: Uuid,
+    pub parent_step_name: String,
+    pub parent_step_status: String,
+}
+
 /// Aggregate duration statistics over a window of completed jobs.
 ///
 /// `sample_size` is the row count behind the percentiles. Callers should treat
@@ -1083,6 +1093,33 @@ impl JobRepo {
         .context("Failed to cancel job")?;
 
         Ok(result.rows_affected() > 0)
+    }
+
+    /// Live (`pending`/`running`) `type: task` children whose parent step is
+    /// no longer `running` — a timeout failed it, or the child was inserted
+    /// after that — at most `limit`, oldest first. Recovery cancels them.
+    /// `agent_tool` children are not listed: an agent step's tool children
+    /// are not its own execution.
+    pub async fn list_orphaned_task_children(
+        pool: &PgPool,
+        limit: i64,
+    ) -> Result<Vec<OrphanedTaskChild>> {
+        sqlx::query_as::<_, OrphanedTaskChild>(
+            "SELECT c.job_id AS child_job_id, c.parent_job_id AS parent_job_id, \
+                    c.parent_step_name AS parent_step_name, s.status AS parent_step_status \
+             FROM job c \
+             JOIN job_step s ON s.job_id = c.parent_job_id AND s.step_name = c.parent_step_name \
+             WHERE c.parent_job_id IS NOT NULL \
+               AND c.status IN ('pending', 'running') \
+               AND c.source_type = 'task' \
+               AND s.status <> 'running' \
+             ORDER BY c.created_at, c.job_id \
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("list orphaned task children")
     }
 
     /// Get active child jobs for a parent job (for recursive cancellation)

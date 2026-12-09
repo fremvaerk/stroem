@@ -1043,6 +1043,78 @@ async fn test_fail_or_retry_never_retries_task_step() -> Result<()> {
     Ok(())
 }
 
+/// A `for_each` placeholder never takes the retry branch: it has no execution
+/// of its own (its instances carry the retry budget and retry themselves).
+#[tokio::test]
+async fn test_fail_or_retry_never_retries_placeholder() -> Result<()> {
+    let pool = setup_db().await?;
+    let job_id = make_job(&pool, "t").await?;
+    make_running_step_with_retry(&pool, job_id, "fan", Some(2)).await?;
+    sqlx::query(
+        "UPDATE job_step SET for_each_expr = '[1, 2]', worker_id = NULL \
+         WHERE job_id = $1 AND step_name = 'fan'",
+    )
+    .bind(job_id)
+    .execute(&pool)
+    .await?;
+
+    let outcome =
+        JobStepRepo::fail_or_retry(&pool, job_id, "fan", "boom", &[], |_| 7, None).await?;
+    assert_eq!(
+        outcome,
+        FailOutcome::Failed {
+            attempt: 0,
+            max: None
+        }
+    );
+    let row = JobStepRepo::get_step(&pool, job_id, "fan").await?.unwrap();
+    assert_eq!((row.status.as_str(), row.retry_attempt), ("failed", 0));
+    Ok(())
+}
+
+/// A step of a job that is already terminal (cancelled, failed) never takes
+/// the retry branch: the kill report of a cancelled job's running step must
+/// not put the step back to `ready`, where a worker would claim it again.
+#[tokio::test]
+async fn test_fail_or_retry_never_retries_step_of_terminal_job() -> Result<()> {
+    let pool = setup_db().await?;
+    for job_status in ["cancelled", "failed"] {
+        let job_id = make_job(&pool, "t").await?;
+        make_running_step_with_retry(&pool, job_id, "s", Some(2)).await?;
+        sqlx::query("UPDATE job SET status = $2, completed_at = NOW() WHERE job_id = $1")
+            .bind(job_id)
+            .bind(job_status)
+            .execute(&pool)
+            .await?;
+
+        let outcome = JobStepRepo::fail_or_retry(
+            &pool,
+            job_id,
+            "s",
+            "Process exited with code -1",
+            &[],
+            |_| 7,
+            None,
+        )
+        .await?;
+        assert_eq!(
+            outcome,
+            FailOutcome::Failed {
+                attempt: 0,
+                max: None
+            },
+            "job {job_status}"
+        );
+        let row = JobStepRepo::get_step(&pool, job_id, "s").await?.unwrap();
+        assert_eq!(
+            (row.status.as_str(), row.retry_attempt),
+            ("failed", 0),
+            "job {job_status}"
+        );
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_fail_or_retry_precondition() -> Result<()> {
     let pool = setup_db().await?;
@@ -1314,6 +1386,117 @@ async fn test_stale_step_info_carries_claim_started_at() -> Result<()> {
     let mine = timed_out.iter().find(|s| s.job_id == job_id).unwrap();
     assert_eq!(mine.started_at, row.started_at);
     assert_eq!(mine.claim(), by_worker[0].claim());
+    Ok(())
+}
+
+/// A `for_each` step's `timeout` applies to each instance: the placeholder
+/// row carries `timeout_secs` and runs for the whole loop, but it never times
+/// out itself. An instance does.
+#[tokio::test]
+async fn test_timed_out_steps_skip_for_each_placeholders() -> Result<()> {
+    let pool = setup_db().await?;
+    let job_id = make_job(&pool, "t").await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            make_step(job_id, "fan", "running"),
+            make_step(job_id, "fan[0]", "running"),
+        ],
+    )
+    .await?;
+    sqlx::query(
+        "UPDATE job_step SET timeout_secs = 60, started_at = NOW() - INTERVAL '1 hour' \
+         WHERE job_id = $1",
+    )
+    .bind(job_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE job_step SET for_each_expr = '[1]' WHERE job_id = $1 AND step_name = 'fan'",
+    )
+    .bind(job_id)
+    .execute(&pool)
+    .await?;
+    sqlx::query(
+        "UPDATE job_step SET loop_source = 'fan', loop_index = 0, loop_total = 1 \
+         WHERE job_id = $1 AND step_name = 'fan[0]'",
+    )
+    .bind(job_id)
+    .execute(&pool)
+    .await?;
+
+    let names: Vec<String> = JobStepRepo::get_timed_out_steps(&pool)
+        .await?
+        .into_iter()
+        .filter(|s| s.job_id == job_id)
+        .map(|s| s.step_name)
+        .collect();
+    assert_eq!(names, vec!["fan[0]".to_string()]);
+    Ok(())
+}
+
+/// The recovery cleanup's selection: live `type: task` children whose parent
+/// step is no longer `running`. Not selected: a child under a running step,
+/// a terminal child, an `agent_tool` child.
+#[tokio::test]
+async fn test_orphaned_task_children() -> Result<()> {
+    let pool = setup_db().await?;
+    let parent = make_job(&pool, "parent").await?;
+    JobStepRepo::create_steps(
+        &pool,
+        &[
+            make_step(parent, "timed-out", "failed"),
+            make_step(parent, "live", "running"),
+            make_step(parent, "agent", "failed"),
+        ],
+    )
+    .await?;
+
+    async fn child(
+        pool: &PgPool,
+        parent: Uuid,
+        step: &str,
+        source_type: &str,
+        status: &str,
+    ) -> Result<Uuid> {
+        let id = make_job(pool, "child").await?;
+        sqlx::query(
+            "UPDATE job SET parent_job_id = $2, parent_step_name = $3, source_type = $4, \
+             status = $5 WHERE job_id = $1",
+        )
+        .bind(id)
+        .bind(parent)
+        .bind(step)
+        .bind(source_type)
+        .bind(status)
+        .execute(pool)
+        .await?;
+        Ok(id)
+    }
+    let orphan_pending = child(&pool, parent, "timed-out", "task", "pending").await?;
+    let orphan_running = child(&pool, parent, "timed-out", "task", "running").await?;
+    child(&pool, parent, "timed-out", "task", "completed").await?;
+    child(&pool, parent, "live", "task", "running").await?;
+    child(&pool, parent, "agent", "agent_tool", "running").await?;
+
+    let mut found = JobRepo::list_orphaned_task_children(&pool, 100).await?;
+    found.sort_by_key(|o| o.child_job_id);
+    let mut expected = vec![orphan_pending, orphan_running];
+    expected.sort();
+    assert_eq!(
+        found.iter().map(|o| o.child_job_id).collect::<Vec<_>>(),
+        expected
+    );
+    for o in &found {
+        assert_eq!(o.parent_job_id, parent);
+        assert_eq!(o.parent_step_name, "timed-out");
+        assert_eq!(o.parent_step_status, "failed");
+    }
+    assert_eq!(
+        JobRepo::list_orphaned_task_children(&pool, 1).await?.len(),
+        1,
+        "bounded by the limit"
+    );
     Ok(())
 }
 
