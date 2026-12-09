@@ -142,10 +142,9 @@ async fn sweep(state: &AppState) -> Result<()> {
         state
             .append_server_log(
                 step_info.job_id,
-                &format!(
-                    "[recovery] Step '{}' timed out, marking as failed",
-                    step_info.step_name
-                ),
+                // Neutral: the failure below may still be retried (a
+                // `[retry]` line follows then).
+                &format!("[recovery] Step '{}' timed out", step_info.step_name),
             )
             .await;
 

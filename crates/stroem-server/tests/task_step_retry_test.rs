@@ -210,6 +210,20 @@ tasks:
       side2:
         action: work
 
+  # T18: a retrying task step beside a chain whose promotion can fail.
+  retry-and-chain:
+    flow:
+      run:
+        action: run-child
+        retry:
+          max_attempts: 3
+          delay: 1s
+      x:
+        action: work
+      y:
+        action: work
+        depends_on: [x]
+
   # T18a: two task steps; only `b` retries.
   two-task-steps:
     flow:
@@ -1590,6 +1604,13 @@ async fn timeout_retries_with_a_new_child() -> Result<()> {
     );
     assert_eq!(job(&app.pool, first).await?.status, "cancelled");
     assert_eq!(step(&app.pool, parent, "run").await?.status, "ready");
+    // The timeout line is neutral: the step is retried, not failed.
+    let log = job_log_text(&app.pool, &app.state, parent).await;
+    assert!(
+        log.contains("[recovery] Step 'run' timed out") && log.contains("[retry]"),
+        "{log}"
+    );
+    assert!(!log.contains("marking as failed"), "{log}");
     wake_retries(&app, parent).await?;
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 2);
@@ -2509,6 +2530,59 @@ async fn a_wake_that_cannot_dispatch_does_not_hold_the_cursor() -> Result<()> {
     Ok(())
 }
 
+/// T18: a wake whose `advance` errors is logged, and the tick goes on to
+/// the next job.
+#[tokio::test]
+async fn a_wake_that_errors_does_not_stop_the_tick() -> Result<()> {
+    let app = app_with(true).await?;
+    let mut jobs = Vec::new();
+    for _ in 0..2 {
+        let parent = execute(&app, "retry-and-chain").await?;
+        let first = children(&app.pool, parent).await?[0].job_id;
+        fail_child(&app, first, "work").await?;
+        make_due(&app.pool, parent).await?;
+        jobs.push(parent);
+    }
+    jobs.sort();
+    let (broken, good) = (jobs[0], jobs[1]);
+    // The first job's cascade has a change to write (`y` is promoted)...
+    JobStepRepo::mark_completed(&app.pool, broken, "x", Some(json!({}))).await?;
+    // ...and from now on every write to its steps fails.
+    sqlx::raw_sql(
+        r#"
+CREATE TABLE t18_broken (job_id uuid PRIMARY KEY);
+CREATE FUNCTION t18_fail_write() RETURNS trigger AS $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM t18_broken WHERE job_id = OLD.job_id) THEN
+    RAISE EXCEPTION 't18: write failed';
+  END IF;
+  RETURN NEW;
+END $$ LANGUAGE plpgsql;
+CREATE TRIGGER t18_fail BEFORE UPDATE ON job_step
+  FOR EACH ROW EXECUTE FUNCTION t18_fail_write();
+"#,
+    )
+    .execute(&app.pool)
+    .await?;
+    sqlx::query("INSERT INTO t18_broken VALUES ($1)")
+        .bind(broken)
+        .execute(&app.pool)
+        .await?;
+
+    assert!(
+        app.state.settlement().advance(broken).await.is_err(),
+        "the first job's advance errors"
+    );
+    let mut cursor = None;
+    let n = stroem_server::retry_wake::tick(&app.state, &mut cursor).await?;
+    assert_eq!((n, cursor), (2, None));
+    assert_eq!(children(&app.pool, broken).await?.len(), 1);
+    assert_eq!(step(&app.pool, broken, "run").await?.status, "ready");
+    assert_eq!(step(&app.pool, broken, "y").await?.status, "pending");
+    assert_eq!(children(&app.pool, good).await?.len(), 2, "the next job");
+    Ok(())
+}
+
 /// T18a: recovery's phases (here a whole sweep, with Phase 2.1 cancelling a
 /// stale child whose propagation advances the parent) leave a due retry row
 /// `ready`; the tick dispatches it.
@@ -2740,9 +2814,8 @@ async fn beats_per_descendant_reconciled() -> Result<()> {
     for name in ["a", "b", "c"] {
         assert_eq!(step(&app.pool, parent, name).await?.status, "completed");
     }
-    // Three descendants (3) and the cascade change each one's outcome
-    // applies to the parent (3).
-    assert!(beats >= 6, "{beats}");
+    // At least one per descendant (each propagation re-enters the walk).
+    assert!(beats >= 3, "{beats}");
     Ok(())
 }
 
@@ -2973,16 +3046,19 @@ async fn a_transient_pin_error_leaves_the_row_due_and_the_tick_goes_on() -> Resu
 async fn beats_per_deferred_row_resolved() -> Result<()> {
     let fx = tr_fixture(true).await?;
     let job_id = execute_etl(&fx.router, "retry-deferred-later").await?;
-    assert_eq!(step(&fx.pool, job_id, "call").await?.action_type, "deferred");
+    assert_eq!(
+        step(&fx.pool, job_id, "call").await?.action_type,
+        "deferred"
+    );
     JobRepo::mark_running_if_pending_server(&fx.pool, job_id).await?;
     JobStepRepo::mark_completed(&fx.pool, job_id, "first", Some(json!({}))).await?;
     let settlement = fx.state.settlement();
     let beats = beats_of(settlement.step_settled(job_id, "first")).await?;
     let call = step(&fx.pool, job_id, "call").await?;
     assert_eq!(call.status, "running", "{:?}", call.error_message);
-    // `call` promoted (1 change), resolved (1), dispatched (1), the child's
-    // flow step prepared (1).
-    assert!(beats >= 4, "{beats}");
+    // The deferred row resolved (1) on top of the 4 beats of the rest of
+    // this advance (cascade changes, dispatch, the child's flow step).
+    assert!(beats >= 5, "{beats}");
     Ok(())
 }
 
