@@ -419,7 +419,7 @@ Each entry in a task's `flow` map defines a step. Steps can reference a named ac
 | `depends_on` | list | `[]` | Dependencies that must reach a terminal state before this one is decided (see [Dependencies](#dependencies) for the full `{step, accept}` / `all` / `any` shape) |
 | `input` | map | `{}` | Input values passed to the action. Values support Tera templates |
 | `continue_on_failure` | bool | `false` | Self-scoped only: if this step fails, its failure does not fail the job. Has no effect on whether anything downstream runs — that's `depends_on`'s `accept` sets on each dependent (see [Dependencies](#dependencies)) |
-| `timeout` | duration | — | Step execution timeout. Max `24h` (86400s) |
+| `timeout` | duration | — | Step execution timeout. Max `24h` (86400s). With `for_each`, it applies to each instance, not to the whole loop |
 | `when` | string | — | Tera condition. Falsy values: empty string, `"false"`, `"null"`, `"none"` (case-insensitive), `"[]"`, `"{}"` and any number equal to zero (`"0"`, `"0.0"`) |
 | `for_each` | string or list | — | Tera expression or literal JSON array. Creates one instance per item |
 | `sequential` | bool | `false` | Run `for_each` instances one at a time instead of in parallel |

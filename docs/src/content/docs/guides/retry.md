@@ -328,6 +328,10 @@ tasks:
 
 On success (before exhausting retries), `on_success` hooks fire normally.
 
+### Retry + cancellation
+
+When a job is cancelled, its steps are not retried: a running step that the cancellation stops fails, whatever retry budget it has left. This also applies to a child job that the server cancels when its parent `type: task` step times out.
+
 ### Retry + task actions
 
 `retry:` has **no effect** on a step whose action is `type: task`, whether you set it on the step or on the `type: task` action. The step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. `stroem validate` gives a warning for `retry:` in both places.
@@ -337,7 +341,7 @@ The task-level `retry:` of the child task also has no effect while that task run
 To retry the work that a `type: task` step does, use one of these:
 
 - **Retry on the steps of the child task.** They retry in place, inside the child job.
-- **Task-level retry on the top-level task.** When the child job fails, the `type: task` step fails, and so does the parent job. The parent's task-level retry then creates a new job of the parent task, and that job runs the `type: task` step again with a new child job.
+- **Task-level retry on the top-level task.** When the child job fails, the `type: task` step fails. If the parent job then fails too (for example, the step has no `continue_on_failure: true`), the parent's task-level retry creates a new job of the parent task, and that job runs the `type: task` step again with a new child job. Task-level retry fires only when the job itself ends `failed`.
 
 ```yaml
 tasks:
