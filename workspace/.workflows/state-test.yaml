@@ -11,9 +11,43 @@ actions:
       fi
       echo "TEMPLATE_GREETING: {{ state.greeting | default(value='(no greeting)') }}"
 
+  # STATE: / GLOBAL_STATE: lines printed well before the step ends: the worker
+  # pushes logs every second, and these lines must still reach the snapshot.
+  emit-state-lines:
+    type: script
+    input:
+      token: { type: string, required: true }
+    script: |
+      #!/bin/bash
+      set -e
+      echo 'STATE: {"early_token": "{{ input.token }}"}'
+      echo 'GLOBAL_STATE: {"e2e_state_lines_token": "{{ input.token }}"}'
+      sleep 2
+      echo "EMIT_DONE"
+
+  read-state-lines:
+    type: script
+    script: |
+      #!/bin/bash
+      echo "EARLY_STATE={% if state %}{{ state.early_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
+      echo "EARLY_GLOBAL={% if global_state %}{{ global_state.e2e_state_lines_token | default(value='(missing)') }}{% else %}(no state){% endif %}"
+
 tasks:
   read-state:
     mode: distributed
     flow:
       read:
         action: read-state
+
+  state-lines:
+    mode: distributed
+    input:
+      token: { type: string, required: true }
+    flow:
+      emit:
+        action: emit-state-lines
+        input:
+          token: "{{ input.token }}"
+      read:
+        action: read-state-lines
+        depends_on: [emit]
