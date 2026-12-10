@@ -353,7 +353,7 @@ tasks:
           delay: "1m"
 ```
 
-**Steps from an older release.** Before this release, `retry:` on a `type: task` step had no effect. A step that an older release created still does not retry after the upgrade: it fails on the first failure of its child job. For the upgrade itself, see [Recovery: Upgrade](/operations/recovery/#upgrade).
+**Steps from an older release.** Before this release, `retry:` on a `type: task` step had no effect. A step that an older release created never retries, also after the upgrade, and neither do the `for_each` instances expanded from such a step. For the upgrade itself, see [Recovery: Upgrade](/operations/recovery/#upgrade).
 
 **Which failures retry:**
 
@@ -383,7 +383,7 @@ A `type: task` action used directly as a hook (`on_error: - action: run-subtask`
 
 #### Other ways to retry the work
 
-Without `retry:` on the `type: task` step, the step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. These also retry the work:
+Without `retry:` on the step and on its `type: task` action, the step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. These also retry the work:
 
 - **Retry on the steps of the child task.** They retry in place, inside the child job.
 - **Task-level retry on the top-level task.** When the child job fails, the `type: task` step fails. If the parent job then fails too (for example, the step has no `continue_on_failure: true`), the parent's task-level retry creates a new job of the parent task, and that job runs the `type: task` step again with a new child job. Task-level retry fires only when the job itself ends `failed`.

@@ -2357,8 +2357,8 @@ async fn row_without_template_never_retries() -> Result<()> {
     Ok(())
 }
 
-/// T27 (b): a Phase A row at attempt 0 with an unstamped child settles from
-/// that child.
+/// T27 (b): a Phase A row at attempt 0 (no template, no budget) with an
+/// unstamped child settles from that child.
 #[tokio::test]
 async fn unstamped_child_settles_an_attempt_0_row() -> Result<()> {
     let app = app().await?;
@@ -2369,6 +2369,14 @@ async fn unstamped_child_settles_an_attempt_0_row() -> Result<()> {
         .bind(first)
         .execute(&app.pool)
         .await?;
+    sqlx::query(
+        "UPDATE job_step SET input_template = NULL, max_retries = NULL, \
+         retry_backoff_secs = NULL, retry_strategy = NULL \
+         WHERE job_id = $1 AND step_name = 'run'",
+    )
+    .bind(parent)
+    .execute(&app.pool)
+    .await?;
     claim_and_report(&app, &worker, first, "work", json!({"exit_code": 0})).await;
     assert_eq!(step(&app.pool, parent, "run").await?.status, "completed");
     Ok(())

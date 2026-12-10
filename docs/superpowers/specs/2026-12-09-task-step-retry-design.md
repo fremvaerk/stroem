@@ -534,6 +534,8 @@ failure is only in `error_message`.
     them the precondition is required (§ 4.1). A deferred row can resolve to
     a task action, so it is listed too.
   - Phase A creates no new such row.
+  - Run after the upgrade, the query adds `AND s.input_template IS NULL`: a
+    row of this release in retry backoff is not legacy.
   - The leader logs a warning for each row that matches the query AND has no
     `input_template` (rows of this release that are in retry backoff match
     the query but are not legacy), at its first sweep after the upgrade. The
@@ -557,13 +559,14 @@ failure is only in `error_message`.
   attempt 0, so they are stale: Phase 2.1 cancels them and the step fails at
   its step timeout), and its `propagate` does not check the attempt (a stale
   child that settles can settle a later attempt). The docs name the window
-  and how to avoid it: one replica or `strategy: Recreate` during the
-  upgrade.
+  and how to avoid it: `strategy: Recreate` during the upgrade (one replica
+  is not enough: the chart's `RollingUpdate` has `maxSurge: 1`).
 - **Rollback**: no drain step. An older release has no wake-up, and its
   dispatch ignores `retry_at`: a waiting row starts at the next event that
   advances its job, and a waiting row whose job has no other live step stays
   `ready`. The operations docs give a query for such jobs after the
-  downgrade, to cancel them.
+  downgrade (only jobs with no other step that runs, waits for an approval
+  or waits for a worker), to examine and cancel them.
 - Workers: no change. The UI is embedded in the server.
 
 ### 5.1 Known limits (pre-existing, TODO.md)

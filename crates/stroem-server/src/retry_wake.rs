@@ -111,7 +111,7 @@ pub async fn leader_tick(state: &AppState, ls: &mut LoopState) -> Result<Option<
 /// it, and the recovery guide states the one guarantee (§ 4.1).
 const LEGACY_ROW_WARNING: &str = "legacy task step row (retry_attempt > 0, no input template): \
      the rollout precondition of task step retry is not met; let the job finish or cancel it \
-     (see the recovery guide, \"Upgrade and turn it on\")";
+     (see the recovery guide, \"Upgrade\")";
 
 /// The loop's legacy-row check at a leader tick: [`warn_legacy_rows`]
 /// until one scan succeeds (`checked`), so once per process. Returns the
@@ -217,7 +217,7 @@ mod tests {
     fn the_legacy_warning_names_the_action_and_no_outcome() {
         assert!(LEGACY_ROW_WARNING.contains("rollout precondition of task step retry is not met"));
         assert!(LEGACY_ROW_WARNING.contains("let the job finish or cancel it"));
-        assert!(LEGACY_ROW_WARNING.contains("Upgrade and turn it on"));
+        assert!(LEGACY_ROW_WARNING.contains("the recovery guide, \"Upgrade\""));
         for prediction in ["timeout", "settles", "completed", "failed", "waits"] {
             assert!(
                 !LEGACY_ROW_WARNING.contains(prediction),
