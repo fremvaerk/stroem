@@ -564,9 +564,10 @@ failure is only in `error_message`.
 - **Rollback**: no drain step. An older release has no wake-up, and its
   dispatch ignores `retry_at`: a waiting row starts at the next event that
   advances its job, and a waiting row whose job has no other live step stays
-  `ready`. The operations docs give a query for such jobs after the
-  downgrade (only jobs with no other step that runs, waits for an approval
-  or waits for a worker), to examine and cancel them.
+  `ready`. The operations docs give a query that lists the candidate jobs
+  after the downgrade (every live job with a waiting row); the operator
+  examines each and cancels only a job in which nothing can still send a
+  result.
 - Workers: no change. The UI is embedded in the server.
 
 ### 5.1 Known limits (pre-existing, TODO.md)
