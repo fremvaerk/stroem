@@ -65,7 +65,7 @@ To avoid this window, stop every old replica before the first new one starts, at
 
 ### Roll back
 
-An older release has no retry loop, and it ignores the retry `delay`. A `type: task` step that waits for its next attempt when you downgrade starts only when another event moves its job forward: the next result of another step of the job, or of one of its child jobs, starts it at once. If nothing in the job can still send such a result, the step stays `ready`. After the downgrade, this query lists the jobs that have a step that waits for its retry:
+An older release has no retry loop, and it ignores the retry `delay`. A `type: task` step that waits for its next attempt when you downgrade can start only when something else moves its job forward; if nothing does, the step stays `ready` and the job does not end. After the downgrade, this query lists the jobs that have a step that waits for its retry:
 
 ```sql
 SELECT DISTINCT s.job_id FROM job_step s JOIN job j USING (job_id)
@@ -73,7 +73,7 @@ WHERE s.action_type = 'task' AND s.status = 'ready' AND s.retry_attempt > 0
   AND j.status IN ('pending', 'running');
 ```
 
-The list holds candidates, not stuck jobs. Examine each job, and cancel it only when nothing in it can still send a result: for example, no step of the job or of its child jobs is `running`, no worker step waits in `ready`, and no approval is `suspended`.
+The list holds candidates, not stuck jobs: many of them still move forward on their own. Examine each job before you cancel it.
 
 The release adds migration `056`, which only adds two nullable columns (no table scan, no manual step). As with every migration, a server binary older than the migration refuses to start against the migrated database. To downgrade, stop every new replica, run `DELETE FROM _sqlx_migrations WHERE version = 56`, then start the old release; the columns can stay. A later upgrade applies `056` again without error.
 

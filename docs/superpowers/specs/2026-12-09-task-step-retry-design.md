@@ -566,8 +566,8 @@ failure is only in `error_message`.
   advances its job, and a waiting row whose job has no other live step stays
   `ready`. The operations docs give a query that lists the candidate jobs
   after the downgrade (every live job with a waiting row); the operator
-  examines each and cancels only a job in which nothing can still send a
-  result.
+  examines each before a cancel. The docs give no rule for the cancel and
+  no promise of when the row starts.
 - Workers: no change. The UI is embedded in the server.
 
 ### 5.1 Known limits (pre-existing, TODO.md)
