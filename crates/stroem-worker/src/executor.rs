@@ -1,12 +1,13 @@
 use anyhow::{Context, Result};
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use stroem_common::models::job::ActionType;
 use stroem_runner::traits::RunInputs;
 use stroem_runner::{LogCallback, LogLine, RunConfig, RunResult, Runner, RunnerMode, ShellRunner};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClaimedStep, ServerClient};
+use crate::state_lines::SharedStateLines;
 
 /// Returns true if this step's action type runs user code that may write to
 /// `/artifacts`. False for `agent`, `approval`, and `task` — those don't shell
@@ -132,6 +133,8 @@ impl StepExecutor {
     /// When `None` (e.g. agent/approval/task steps), no `ARTIFACTS_DIR` env var is exported and no
     /// artifact mount is configured. The caller owns the tempdir's lifetime so it survives the
     /// post-execution scan/upload phase.
+    /// `state_lines` receives every log line when it arrives, so the caller gets the step's
+    /// `STATE:` / `GLOBAL_STATE:` stdout lines even after the log pusher drained `log_buffer`.
     #[allow(clippy::too_many_arguments)]
     // `skip_all`: the full `ClaimedStep` must never be a span field — its spec/input
     // carry rendered secrets (they are `Secret`-wrapped, but keep logs lean too).
@@ -149,6 +152,7 @@ impl StepExecutor {
         global_state_out_dir: Option<&str>,
         artifacts_out_dir: Option<&str>,
         log_buffer: Arc<Mutex<Vec<serde_json::Value>>>,
+        state_lines: SharedStateLines,
         cancel_token: CancellationToken,
         client: &ServerClient,
     ) -> Result<RunResult> {
@@ -302,16 +306,23 @@ impl StepExecutor {
             (Some(emit_tx), Some(handle))
         };
 
-        // Create log callback that pushes to log buffer, intercepting OUTPUT lines for
-        // event source steps.
+        // Create log callback that records state lines, pushes to log buffer and
+        // intercepts OUTPUT lines for event source steps.
         let log_callback: LogCallback = Box::new(move |line: LogLine| {
-            if let Ok(mut buffer) = log_buffer.lock() {
-                buffer.push(serde_json::json!({
+            state_lines
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .observe(&line.stream, &line.line);
+            // Recover a poisoned buffer, as the drain does: a recorded state
+            // line must also reach the job log.
+            log_buffer
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(serde_json::json!({
                     "stream": line.stream,
                     "line": line.line,
                     "timestamp": line.timestamp,
                 }));
-            }
             if let Some(ref tx) = emit_tx_opt {
                 if matches!(line.stream, stroem_runner::LogStream::Stdout) {
                     let trimmed = line.line.trim();
@@ -953,6 +964,7 @@ mod tests {
                 None,
                 None,
                 log_buffer.clone(),
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )
@@ -970,6 +982,51 @@ mod tests {
                 .unwrap_or(false)
         });
         assert!(has_output, "Log buffer should contain the echo output");
+    }
+
+    /// A poisoned log buffer still takes the step's lines, so a recorded
+    /// `STATE:` line never persists without its job-log entry.
+    #[tokio::test]
+    async fn test_execute_step_poisoned_log_buffer_keeps_lines() {
+        let executor = StepExecutor::new();
+        let log_buffer: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let poison = log_buffer.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = poison.lock().unwrap();
+            panic!("poison the log buffer");
+        })
+        .join();
+        assert!(log_buffer.is_poisoned());
+        let state_lines: crate::state_lines::SharedStateLines = Default::default();
+        let client = ServerClient::new("http://localhost:8080", "token", None, None);
+        let step = test_step(Some(serde_json::json!({
+            "script": "echo 'STATE: {\"k\": 1}'"
+        })));
+
+        let result = executor
+            .execute_step(
+                &step,
+                "/tmp",
+                None,
+                None,
+                None,
+                None,
+                None,
+                log_buffer.clone(),
+                state_lines.clone(),
+                CancellationToken::new(),
+                &client,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(result.exit_code, 0);
+        let logs = log_buffer.lock().unwrap_or_else(PoisonError::into_inner);
+        assert!(
+            logs.iter().any(|l| l["line"] == r#"STATE: {"k": 1}"#),
+            "the state line is in the job log: {logs:?}"
+        );
+        assert!(state_lines.lock().unwrap().state().is_some());
     }
 
     #[tokio::test]
@@ -992,6 +1049,7 @@ mod tests {
                 None,
                 None,
                 log_buffer,
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )
@@ -1024,6 +1082,7 @@ mod tests {
                 None,
                 None,
                 log_buffer.clone(),
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )
@@ -1062,6 +1121,7 @@ mod tests {
                 None,
                 None,
                 log_buffer.clone(),
+                Default::default(),
                 CancellationToken::new(),
                 &client,
             )

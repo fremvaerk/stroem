@@ -596,6 +596,29 @@ pass "read-state job rendered state.greeting from query param"
 # Cleanup
 rm -rf "$TMPDIR_STATE"
 
+# --- 15b. STATE: / GLOBAL_STATE: lines printed before a worker log flush ---
+# The emit step prints its state lines, sleeps 2 s (past the worker's 1 s log
+# push) and exits 0; the next step renders what the snapshot stored.
+info "Test: STATE: lines printed before a log flush reach the snapshot"
+SL_TOKEN="sl-$(date +%s)-$$"
+SL_RESP=$(acurl -X POST "$BASE_URL/api/workspaces/default/tasks/state-lines/execute" \
+    -H "Content-Type: application/json" -d "{\"input\": {\"token\": \"$SL_TOKEN\"}}")
+SL_JOB_ID=$(echo "$SL_RESP" | jq -r '.job_id')
+[ -n "$SL_JOB_ID" ] && [ "$SL_JOB_ID" != "null" ] || fail "state-lines execute failed: $SL_RESP"
+SL_POLLED=0; SL_STATUS="pending"
+while [ "$SL_STATUS" != "completed" ] && [ "$SL_STATUS" != "failed" ]; do
+    sleep 2; SL_POLLED=$((SL_POLLED + 2))
+    [ "$SL_POLLED" -lt "$MAX_POLL" ] || { acurl "$BASE_URL/api/jobs/$SL_JOB_ID" | jq .; fail "state-lines did not finish"; }
+    SL_DETAIL=$(acurl "$BASE_URL/api/jobs/$SL_JOB_ID"); SL_STATUS=$(echo "$SL_DETAIL" | jq -r '.status'); printf "."
+done; echo ""
+[ "$SL_STATUS" = "completed" ] || { echo "$SL_DETAIL" | jq .; fail "state-lines failed"; }
+SL_LOGS=$(acurl "$BASE_URL/api/jobs/$SL_JOB_ID/logs" | jq -r '.logs')
+echo "$SL_LOGS" | grep -q "EARLY_STATE=$SL_TOKEN" \
+    || { echo "$SL_LOGS"; fail "task state lost the STATE: line printed before a log flush"; }
+echo "$SL_LOGS" | grep -q "EARLY_GLOBAL=$SL_TOKEN" \
+    || { echo "$SL_LOGS"; fail "global state lost the GLOBAL_STATE: line printed before a log flush"; }
+pass "STATE: and GLOBAL_STATE: lines printed 2 s before the step ended reached the snapshot"
+
 # --- 16. Artifacts: produce, list, download ---
 info "Triggering produce-artifacts task..."
 EXEC_RESP_ART=$(acurl -X POST "$BASE_URL/api/workspaces/test/tasks/produce-artifacts/execute" \
