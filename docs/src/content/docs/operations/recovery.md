@@ -24,7 +24,7 @@ After each failure, the orchestrator cascades: dependent steps are skipped, the 
 
 ## Task step retry
 
-A `type: task` step with `retry:` re-runs with a new child job when its child job fails, or when its step timeout expires while its child job still runs (see [Retry + task actions](/guides/retry/#retry--task-actions)). The server setting `task_step_retry` turns this on; it is `false` by default.
+A `type: task` step with `retry:` re-runs with a new child job when its child job fails, or when its step timeout expires while its child job still runs (see [Retry + task actions](/guides/retry/#retry--task-actions)). There is no setting: every `type: task` step that this release creates can retry. A step that an older release created never retries.
 
 ### The retry loop
 
@@ -32,9 +32,11 @@ A separate background loop, the **task step retry loop** (`retry_wake`), starts 
 
 A retry therefore starts up to one sweep interval after its `delay` has passed, and later when a pass takes long: the loop waits one full sweep interval after each pass, so a retry that becomes due during a long pass (an earlier job of the pass takes long to move forward, or more than 50 jobs have a retry due at the same time) waits for that pass, then for the interval.
 
-The loop runs whatever the setting is: a step created while the setting was on keeps its retries after it is turned off. It has its own row, `retry_wake`, in [`/healthz/detail`](/operations/high-availability/#health-endpoints), in `stroem_background_task_alive` and in `stroem_background_task_last_tick_age_seconds`. It is stalled (`/livez` fails) on the same threshold as the recovery sweeper: 30 minutes or 5× `sweep_interval_secs`, whichever is longer. While it moves a job forward, it records progress for each step, child job and approval it creates, so a large batch is not a stall.
+The loop has its own row, `retry_wake`, in [`/healthz/detail`](/operations/high-availability/#health-endpoints), in `stroem_background_task_alive` and in `stroem_background_task_last_tick_age_seconds`. It is stalled (`/livez` fails) on the same threshold as the recovery sweeper: 30 minutes or 5× `sweep_interval_secs`, whichever is longer. While it moves a job forward, it records progress for each step, child job and approval it creates, so a large batch is not a stall.
 
-### Upgrade and turn it on
+### Upgrade
+
+**Behaviour change.** Before this release, `retry:` on a `type: task` step or on a `type: task` action had no effect, and validation gave a warning. After the upgrade, such a step runs its child task again when the child job fails or the step times out. Before you upgrade, make sure that each such child task can run more than once, or remove its `retry:`.
 
 **Legacy steps.** A release older than the one that stopped retrying `type: task` steps could reset a timed-out `type: task` step (or a `for_each` step) for a retry while its child job still ran. No such step may be live when you upgrade. This query lists them; it must return no row (if it does, let those jobs finish or cancel them). It works on the old schema too:
 
@@ -46,28 +48,27 @@ WHERE s.retry_attempt > 0
   AND j.status IN ('pending', 'running');
 ```
 
-The check is for the upgrade, not for the setting: the retry loop of the new release runs whatever the setting is.
-
 1. Run the query:
    - If your servers run a release that never retries a `type: task` step, run it **before** the upgrade. Such a release creates no new legacy step.
    - If your servers run an older release, upgrade to a release that never retries a `type: task` step first (recommended), then run it. Otherwise, run it **after** the last old replica has stopped: until then, an old replica can still create a legacy step, and it can apply the result of an earlier child job of such a step to the attempt that a new replica started.
-2. Upgrade every server replica to a release that has `task_step_retry`. Workers need no change. After the upgrade, the leader logs a warning, `legacy task step row`, for each legacy step at its first retry loop pass (steps of this release that wait for a retry match the query too, but they are not logged). If a step is in the warning, let its job finish or cancel the job. The new release guarantees only this: the result of a child job that an older release started never changes a `type: task` step in the warning. The retry loop starts no retry before this check has run. The check runs once per server process: a legacy step that an older replica creates after it is not logged, so run the query after the last old replica has stopped.
-3. Set `task_step_retry: true` in `server-config.yaml` (or `STROEM__TASK_STEP_RETRY=true`) on every replica, and restart them.
+2. Upgrade every server replica. Workers need no change. After the upgrade, the leader logs a warning, `legacy task step row`, for each legacy step at its first retry loop pass (steps of this release that wait for a retry match the query too, but they are not logged). If a step is in the warning, let its job finish or cancel the job. The new release guarantees only this: the result of a child job that an older release started never changes a `type: task` step in the warning. The retry loop starts no retry before this check has run. The check runs once per server process: a legacy step that an older replica creates after it is not logged, so run the query after the last old replica has stopped.
+**During a rolling upgrade.** Until the last old replica stops, old and new replicas run side by side (the Helm chart's default `RollingUpdate` does this). If a `type: task` step fails and retries in that period, an old replica:
 
-Turn the setting on only after the upgrade. An older replica that still runs can start a waiting retry before its delay, and it can apply the result of an earlier child job to a later attempt.
+- can start the next attempt before its `delay` has passed;
+- creates that attempt's child job without an attempt number. The new release counts such a child as an earlier attempt: it cancels it and ignores its result, so the step fails when its step timeout expires (cancel the job if the step has no timeout);
+- can apply the result of an earlier child job to a later attempt.
+
+To avoid this window, stop every old replica before the first new one starts (scale the server to one replica, or use `strategy: Recreate`), at the cost of a short downtime.
 
 ### Roll back
 
-1. Set `task_step_retry: false` on every replica.
-2. Wait until no running job has a step that was created while the setting was on, or cancel those jobs. This query must return no row:
+An older release has no retry loop, and it ignores the retry `delay`. A `type: task` step that waits for its next attempt when you downgrade starts only when another event moves its job forward; if its job has no other live step, the step stays `ready`. After the downgrade, this query lists such jobs; cancel them:
 
-   ```sql
-   SELECT DISTINCT s.job_id FROM job_step s JOIN job j USING (job_id)
-   WHERE s.input_template IS NOT NULL
-     AND j.status IN ('pending', 'running');
-   ```
-
-3. Only then downgrade the server. An older release has no retry loop: a step that waits for its next attempt in a job with no other live step would stay `ready`.
+```sql
+SELECT DISTINCT s.job_id FROM job_step s JOIN job j USING (job_id)
+WHERE s.action_type = 'task' AND s.status = 'ready' AND s.retry_attempt > 0
+  AND j.status IN ('pending', 'running');
+```
 
 The release adds migration `056`, which only adds two nullable columns (no table scan, no manual step). As with every migration, a server binary older than the migration refuses to start against the migrated database. To downgrade, stop every new replica, run `DELETE FROM _sqlx_migrations WHERE version = 56`, then start the old release; the columns can stay. A later upgrade applies `056` again without error.
 

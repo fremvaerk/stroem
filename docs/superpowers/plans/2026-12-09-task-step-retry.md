@@ -4,6 +4,8 @@
 
 **Goal:** `retry:` on a `type: task` step or action re-runs the step as a new child job, behind the server switch `task_step_retry`.
 
+> **Update 2026-12-10:** after the implementation gate the user reversed D2 and the switch was removed (Task 9, spec revision 13). The switch in Tasks 3–8 below is history: every row this release creates is eligible.
+
 **Architecture:** Each child carries the parent row's attempt (`job.parent_step_attempt`); the dispatch claim moves into the child's creation transaction and compares the attempt; child results and the step timeout check the attempt; a new leader-gated loop `retry_wake` is the only creator of retry children. The design and every decision are in the spec; this plan names files, interfaces and tests.
 
 **Tech Stack:** Rust (tokio, axum, sqlx runtime queries, PostgreSQL), React 19 + vitest for one UI label, bash e2e.
@@ -134,3 +136,7 @@
 - [ ] `df -h /`; `cargo fmt --check --all`; `cargo clippy --workspace --all-targets -- -D warnings`; `cargo test --workspace --no-fail-fast`; `cd ui && bun run lint && bun run build`; `./tests/e2e.sh` if Docker allows.
 - [ ] Codex implementation gate (fresh thread, scope rule + § 5.1 + removed mechanisms in the first prompt) until MERGE-READY.
 - [ ] Branch checks, push, PR with base `fix/task-step-retry-timeout` while #26 is open. Do not merge.
+
+### Task 9: Remove the switch (user decision 2026-12-10)
+
+- [x] `ServerConfig.task_step_retry` and `JobDefaults.task_step_retry` removed; `build_step` and `deferred_row` always write the template; the hook step needs no override (a `type: task` hook action creates its job in its own branch). Tests: the switch pairs become with/without `retry:`; T25, T27a and T28 build the row without a template by SQL (a row of an older release); the Phase A never-retry tests are deleted where a retry test covers the path, or use a fixture without `retry:`. The e2e override and the config docs lose the setting; `operations/recovery.md` documents the behaviour change, the rolling-upgrade window and a rollback without a drain step.

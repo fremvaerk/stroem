@@ -14,7 +14,7 @@ Strøm has two retry layers:
 
 Both can use **fixed** or **exponential** backoff, with optional **jitter** to prevent thundering herd.
 
-Step-level retry on a `type: task` step re-runs the step with a new child job. The server switch `task_step_retry` must be on. See [Retry + task actions](#retry--task-actions).
+Step-level retry on a `type: task` step re-runs the step with a new child job. See [Retry + task actions](#retry--task-actions).
 
 ## Step-Level Retry
 
@@ -353,7 +353,7 @@ tasks:
           delay: "1m"
 ```
 
-**The server switch.** Retry on a `type: task` step works only when the server setting [`task_step_retry`](/getting-started/configuration/#task_step_retry) is `true` (it is `false` by default). Turn it on only after every server replica runs a release that has it, and after the legacy-step check of the upgrade ([Upgrade and turn it on](/operations/recovery/#upgrade-and-turn-it-on)). Only a step created while the switch is on can retry: a job that was created before, or while the switch was off, behaves as described in [When the switch is off](#when-the-switch-is-off). Turning the switch off stops only new steps; a job that was created while it was on keeps its retries.
+**Steps from an older release.** Before this release, `retry:` on a `type: task` step had no effect. A step that an older release created still does not retry after the upgrade: it fails on the first failure of its child job. For the upgrade itself, see [Recovery: Upgrade](/operations/recovery/#upgrade).
 
 **Which failures retry:**
 
@@ -381,9 +381,9 @@ When the last attempt fails, `continue_on_failure` applies, as for any other ste
 
 A `type: task` action used directly as a hook (`on_error: - action: run-subtask`) creates a top-level job of the target task: the action's `retry:` does not apply, but the target task's own task-level `retry:` does.
 
-#### When the switch is off
+#### Other ways to retry the work
 
-`retry:` on a `type: task` step has no effect. The step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. To retry the work, use one of these:
+Without `retry:` on the `type: task` step, the step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. These also retry the work:
 
 - **Retry on the steps of the child task.** They retry in place, inside the child job.
 - **Task-level retry on the top-level task.** When the child job fails, the `type: task` step fails. If the parent job then fails too (for example, the step has no `continue_on_failure: true`), the parent's task-level retry creates a new job of the parent task, and that job runs the `type: task` step again with a new child job. Task-level retry fires only when the job itself ends `failed`.
@@ -409,7 +409,7 @@ tasks:
           max_attempts: 3       # retries this step inside the child job
 ```
 
-If `work` fails 3 times, `subtask` fails, so `spawn-child` and `parent` fail, and `parent`'s task-level retry creates a new `parent` job. These two kinds of retry also work when the switch is on.
+If `work` fails 3 times, `subtask` fails, so `spawn-child` and `parent` fail, and `parent`'s task-level retry creates a new `parent` job. Both kinds also work together with `retry:` on the `type: task` step.
 
 ## Limits and Constraints
 

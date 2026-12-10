@@ -46,9 +46,6 @@ worker_token: "change-in-production"
 # tasks without explicit timeouts unbounded (existing behaviour).
 # default_step_timeout: 30m
 # default_job_timeout: 4h
-# Optional: retry on `type: task` steps. Turn it on only after every server
-# replica runs a release that has it (default: false).
-# task_step_retry: true
 # Optional: worker recovery settings
 # recovery:
 #   heartbeat_timeout_secs: 120
@@ -119,7 +116,6 @@ worker_token: "change-in-production"
 | `pin_store` | No | Where and how many pinned commits this replica keeps for [git refs](/guides/git-refs/) (see [`pin_store`](#pin_store) below) |
 | `worker_token` | Yes | Shared secret for worker authentication |
 | `recovery` | No | Recovery sweeper settings (see [Recovery](/operations/recovery/)) |
-| `task_step_retry` | No | `true` lets `retry:` on a `type: task` step re-run it with a new child job (default: `false`). See [`task_step_retry`](#task_step_retry) below |
 | `leader` | No | Leader lease and self-release (see [`leader`](#leader) below) |
 | `retention` | No | Data retention settings (see [Retention](/operations/retention/)) |
 | `auth` | No | Authentication config (see [Authentication](/operations/authentication/)) |
@@ -232,21 +228,6 @@ leader:
 | `self_release_after_secs` | `30` | How long the scheduler, recovery, event-source or task step retry loop on the leader must stay stalled, or stay exited, before the leader releases the lock to another replica. `0` turns self-release off. At most `3600`. |
 
 Environment overrides use the usual form, e.g. `STROEM__LEADER__LEASE_SECS=60`.
-
-### `task_step_retry`
-
-```yaml
-task_step_retry: true   # default false
-```
-
-When `true`, `retry:` on a step whose action is `type: task` (on the step or on the action) re-runs the step with a new child job when its child job fails, or when its step timeout expires while the child job still runs. When `false`, `retry:` on such a step has no effect. See [Retry + task actions](/guides/retry/#retry--task-actions).
-
-- Only a step created while the setting is `true` can retry. Turning it off stops only new steps: a running job keeps the retries it was created with.
-- For a `type: task` step the retry budget is limited to the validated range: at most 10 executions, `delay` at most 1 hour.
-- The next attempt starts from the leader's task step retry loop, up to one `recovery.sweep_interval_secs` after the `delay`, and later when the loop's pass before it takes long (see [The retry loop](/operations/recovery/#the-retry-loop)).
-- Check for legacy steps before the upgrade (after it only when you upgrade directly from a release that still retried a timed-out `type: task` step), and turn it on only after every server replica runs a release that has it. To roll back, turn it off and wait for the jobs created while it was on before you downgrade. Both procedures are in [Recovery: Upgrade and turn it on](/operations/recovery/#upgrade-and-turn-it-on) and [Roll back](/operations/recovery/#roll-back).
-
-Environment override: `STROEM__TASK_STEP_RETRY=true`.
 
 ## Agent providers
 

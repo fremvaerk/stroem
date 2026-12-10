@@ -1,6 +1,6 @@
 # Retry on `type: task` steps — Design
 
-Revision 12 (2026-12-09). Builds on Phase A (PR #26, branch
+Revision 13 (2026-12-10). Builds on Phase A (PR #26, branch
 `fix/task-step-retry-timeout`), which makes `retry:` have no effect on a
 `type: task` step on every path. This spec makes it work. Branch
 `feat/task-step-retry`, stacked on Phase A while #26 is open.
@@ -58,6 +58,10 @@ Revision 12 answers the eleventh: the batch insert of `for_each` instances is
 split into statements of at most 1 000 rows (§ 4.3); every per-row loop that
 an `advance` runs beats the retry loop (§ 4.6); test 18c reproduces the
 round-10 order.
+Revision 13 records a user decision after the implementation gate: D2 is
+reversed, there is no server switch (§ 3, § 4.10, § 5). Every row that this
+release creates is eligible; a row an older release created is not. The
+rolling-upgrade window and the weaker rollback are accepted and documented.
 
 ## 1. Problem
 
@@ -146,12 +150,13 @@ Non-goals:
 
 Decided (user, 2026-12-09): every recommendation below is accepted. For D6
 the user chose a separate retry loop over a recovery phase (§ 4.6); the cost
-of D6 is unchanged.
+of D6 is unchanged. On 2026-12-10, after the implementation gate, the user
+reversed D2: no switch (its alternative); § 4.10 and § 5 describe it.
 
 | # | Question | Recommendation | Alternatives |
 |---|---|---|---|
 | D1 | Which failures retry | A current child that ends `failed`, and a step timeout while the current child is live. Not a child that ends `cancelled`, and not a dispatch failure. § 4.4. | (b) Also dispatch failures, like a worker step's claim-time render failure, which retries. (c) Also a child that its own job `timeout:` ended: it ends `cancelled` through `Settlement::cancel`, the same as a user cancel, so this needs a persisted cancel reason (a new column). |
-| D2 | Activation | A server switch, `task_step_retry`, off by default. The operator turns it on after every server replica runs this release. Only rows created while it is on can retry (§ 4.10). | No switch: every `retry:` on a task step or action works at once, with a documented rollout window (§ 5). |
+| D2 | Activation | **Reversed by the user (2026-12-10): no switch, the alternative.** Was: a server switch, `task_step_retry`, off by default. The operator turns it on after every server replica runs this release. Only rows created while it is on can retry (§ 4.10). | No switch: every `retry:` on a task step or action works at once, with a documented rollout window (§ 5). |
 | D3 | Hooks of a failed child | Each child is a whole job: its task-level `on_error` fires once per failed attempt (workspace-level hooks never fire for a child job, `fire_hooks`). The parent's hooks fire only when the parent job ends. | Suppress the child's `on_error` when its failure scheduled a retry. `propagate` runs before the child's hooks in the same terminal handling (`settlement/mod.rs:429-513`), so it can return the outcome. |
 | D4 | The child task's own task-level `retry:` | Unchanged: a child job never retries at task level (`terminal::plan` gates on top-level). | Use it as the step's default when neither the step nor the action has `retry:`. |
 | D5 | Overlap after a timeout | Accept it and document it. Phase 2.1 asks for the earlier child's cancel in the same sweep (or a later one under backlog, § 4.7), and its running worker steps stop only at the worker's next cancellation poll, so the next attempt can start before they stop. A longer `delay:` makes the overlap less likely. | Dispatch the next attempt only when earlier children have no `running` step. An interrupted cancel leaves such a step `running` (TODO.md, "Cancellation is not durable"), so this can block the step until its timeout. |
@@ -276,8 +281,7 @@ Results:
 ### 4.3 Input template and eligibility
 
 A new column, `job_step.input_template JSONB NULL` (migration 056). It is
-written only when the row is created, and only while the switch is on
-(§ 4.10):
+written only when the row is created (§ 4.10):
 
 - `build_step` writes the flow step's input there for a `type: task` row;
 - `deferred_row` writes it for every deferred row (its action type is known
@@ -373,9 +377,7 @@ failure is only in `error_message`.
   have a **due retry row**: `ready`, `action_type = 'task'`, `for_each_expr
   IS NULL`, `retry_attempt > 0`, `retry_at IS NULL OR retry_at <= NOW()`
   (the claim's predicate, § 4.2). It calls `advance` for each job in turn;
-  one `advance` dispatches every due row of the job. It runs whatever the
-  switch is: a row created while the switch was on, or a legacy row, still
-  needs it.
+  one `advance` dispatches every due row of the job.
 - **Only the retry loop creates retry children.** The loop runs each
   `advance` inside a retry-wake scope (a tokio task-local that carries its
   heartbeat). The task dispatch pass creates a child for a row at
@@ -484,7 +486,7 @@ failure is only in `error_message`.
   `retry_at = GREATEST(retry_at, <its deadline>)`, so a root task step whose
   first child already failed keeps its own (later) step deadline.
 - **Restart and Re-run:** a new job; its task rows start at attempt 0, with a
-  template when the switch is on. Carried rows copy no retry state
+  template. Carried rows copy no retry state
   (`restart::Seed`).
 - **Depth limit:** unchanged; exceeded is a dispatch failure (no retry).
 - **Tree size:** every attempt is a job. A `for_each` over N task instances
@@ -495,23 +497,22 @@ failure is only in `error_message`.
 
 ### 4.10 Activation (D2) and removal of the Phase A rule
 
-- Server config `task_step_retry: bool`, default `false`. While it is on,
-  row creation writes the template (§ 4.3) and `build_step` writes the
-  (clamped, D9) budget on a `type: task` row. A `for_each` placeholder's
-  creation decides for all its instances: expansion copies the placeholder's
-  template and budget whatever the switch is at expansion time (a loop behind
-  an approval that is expanded after the switch went off still retries). The
-  rollback drain covers such a placeholder (§ 5). While it is off, neither: a
-  task row is as in Phase A. The deferred resolve writes a task row's budget
-  only when the row has a template, so the switch at the row's creation
-  decides, not the switch at its resolve. A row keeps what it was created
-  with: turning the switch off stops only new rows.
+- No switch (D2 reversed, 2026-12-10). Row creation writes the template
+  (§ 4.3) and `build_step` writes the (clamped, D9) budget on every
+  `type: task` row. A `for_each` placeholder's creation decides for all its
+  instances: expansion copies the placeholder's template and budget, so a
+  placeholder that an older release created (no template) gives instances
+  that never retry. The deferred resolve writes a task row's budget only when
+  the row has a template, so the row's creation decides, not its resolve. A
+  row that an older release created has no template and behaves as in
+  Phase A.
 - `fail_or_retry`: the Phase A `action_type = 'task'` never-retry becomes the
   § 4.4 conditions. Keep the placeholder and terminal-job rules.
 - Validation: remove the two warnings (`retry:` on a step that uses a
   `type: task` action, and on a `type: task` action).
-- The Phase A tests that assert "no retry" keep asserting it with the switch
-  off, and assert the retry with it on.
+- The Phase A tests that assert "no retry" are deleted where a retry test
+  covers the same path, or keep their assertion on a step without `retry:`
+  or on a row without a template.
 
 ## 5. Rollout
 
@@ -546,18 +547,23 @@ failure is only in `error_message`.
   JSONB` (nullable, no default: catalog-only changes). An older binary does
   not start after it (sqlx `VersionMissing`); a rollback deletes the history
   row, and the migration stays re-runnable.
-- Upgrade every server replica, then turn `task_step_retry` on (D2). Before
-  that, nothing retries.
-- If the switch is turned on while an older replica still runs: that
-  replica's claim ignores `retry_at` (a waiting row can start early), its
-  children have no stamp, and its `propagate` does not check the attempt (a
-  stale child that settles can settle a later attempt). The docs say to turn
-  the switch on only after the upgrade.
-- **Rollback** after the switch was on: turn the switch off, then wait until
-  no `pending`/`running` job has a row with an `input_template` (task or
-  still deferred; a query in the operations docs), or cancel those jobs. Only then downgrade: an older release has no
-  wake-up, so a waiting row whose job has no other live step would stay
-  `ready`.
+- Upgrade every server replica (D2 reversed: no switch). From the upgrade on,
+  `retry:` on a `type: task` step or action acts; before, it had no effect
+  and validation warned. The docs tell the operator to check that each such
+  child task can run more than once, or to remove its `retry:`.
+- **Rolling-upgrade window** (accepted by the user, 2026-12-10): while an
+  older replica still runs, its claim ignores `retry_at` (a waiting row can
+  start early), its children have no stamp (this release counts them as
+  attempt 0, so they are stale: Phase 2.1 cancels them and the step fails at
+  its step timeout), and its `propagate` does not check the attempt (a stale
+  child that settles can settle a later attempt). The docs name the window
+  and how to avoid it: one replica or `strategy: Recreate` during the
+  upgrade.
+- **Rollback**: no drain step. An older release has no wake-up, and its
+  dispatch ignores `retry_at`: a waiting row starts at the next event that
+  advances its job, and a waiting row whose job has no other live step stays
+  `ready`. The operations docs give a query for such jobs after the
+  downgrade, to cancel them.
 - Workers: no change. The UI is embedded in the server.
 
 ### 5.1 Known limits (pre-existing, TODO.md)
@@ -635,7 +641,7 @@ stroem-db:
 12. The compensation after an initialisation error leaves a `cancelled` child
     `cancelled`.
 
-stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
+stroem-server (`tests/task_step_retry_test.rs`):
 
 13. The child fails once, then succeeds: the step and the job complete; two
     children with attempts 0 and 1; one `retry_history` entry that names the
@@ -682,8 +688,8 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
 18c. Attempt 0 ignores `retry_at`, in the round-10 order: cascade promotes a
     task row of a task-level retry job to `ready`; then `create_retry_job`'s
     delay update runs; the row is at attempt 0 with a future `retry_at`
-    (asserted); the next ordinary `advance` creates its child (switch off and
-    on), and the claim accepts it.
+    (asserted); the next ordinary `advance` creates its child, and the claim
+    accepts it.
 19. The user cancels the current child and its worker holds the
     acknowledgement past the step timeout: the timeout fails the step
     ("Step timed out", no retry), no second child is created, and the child's
@@ -701,8 +707,8 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
 24. `for_each` over a task action: one instance retries, the others do not;
     the placeholder never retries.
 25. A pinned task step: the second child has the same revision. A templated
-    ref: a row created with the switch off and resolved after it is turned on
-    does not retry; a templated task ref that rendered empty on attempt 0 and
+    ref: a deferred row without a template (an older release created it)
+    does not retry after this release resolves it; a templated task ref that rendered empty on attempt 0 and
     would render a tag on attempt 1 stays unpinned.
 26. A `type: file` input reaches the second child.
 27. Compatibility: a row with no template never retries (child failure and
@@ -715,9 +721,8 @@ stroem-server (`tests/task_step_retry_test.rs`, switch on unless named):
     but not a row of this release in retry backoff;
     a `ready` legacy `for_each` placeholder gets no child from dispatch; the
     precondition query lists a spent placeholder that is still deferred.
-28. Switch off: no budget and no template on new task rows; behaviour as
-    Phase A. A `for_each` placeholder created with the switch on and expanded
-    after it went off gives instances that retry.
+28. A `for_each` placeholder without a template (an older release created
+    it) gives instances without one, which never retry.
 29. Each failed child fires its own task-level `on_error` (D3 as
     recommended).
 30. The job detail API returns `child_jobs[].attempt`: the stamp, `null` for
@@ -728,22 +733,22 @@ Other crates and the UI:
 31. stroem-common validation: no warning for `retry:` on a `type: task` step
     or action (the Phase A test, inverted).
 32. `job_creator` unit tests: `build_step` writes the clamped budget and the
-    template for a task action with the switch on, and neither with it off.
+    template for a task action, and no template for a worker action.
 33. UI (vitest): the child job links show the attempt when a step has more
     than one child (D7).
-34. `tests/e2e.sh` (switch on): a child task that fails on its first run (a
+34. `tests/e2e.sh`: a child task that fails on its first run (a
     marker file) and succeeds on the second.
 
 ## 7. Documentation
 
-- `guides/retry.md`: retry on `type: task` steps (the switch, which failures,
+- `guides/retry.md`: retry on `type: task` steps (which failures,
   a new child per attempt, overlap after a timeout, child hooks, file
   selection, a task action used as a hook, wake-up timing: up to one sweep
   interval after `delay`); remove "has no effect".
 - `reference/workflow-yaml.md`, `guides/action-types.md`, `guides/loops.md`:
   remove "has no effect" and the validation warning.
-- Server configuration reference: `task_step_retry`, and the rollback
-  procedure.
+- `operations/recovery.md`: the upgrade (the behaviour change, the
+  rolling-upgrade window) and the rollback procedure.
 - `operations/recovery.md`: Phase 2.1 (stale children); the retry loop.
 - The health docs (`/livez`, `/healthz` background loops): the `retry_wake`
   row; `operations.md` § Health Check.
