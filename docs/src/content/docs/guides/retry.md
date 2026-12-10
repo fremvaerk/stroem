@@ -14,6 +14,8 @@ Strøm has two retry layers:
 
 Both can use **fixed** or **exponential** backoff, with optional **jitter** to prevent thundering herd.
 
+Step-level retry has no effect on a `type: task` step. See [Retry + task actions](#retry--task-actions).
+
 ## Step-Level Retry
 
 Step-level retry retries a single step without re-running dependencies. The step is reset and allows a worker to claim and re-execute it. This is fast and focused, ideal for transient failures.
@@ -326,19 +328,29 @@ tasks:
 
 On success (before exhausting retries), `on_success` hooks fire normally.
 
+### Retry + cancellation
+
+When a job is cancelled, its steps are not retried, whatever retry budget they have left. A step that a worker runs is stopped and ends `failed` (or `completed`, if it finished before the worker saw the cancellation). A running `type: task` step, and the row of a running `for_each` step, end `cancelled`. This also applies to a child job that the server cancels when its parent `type: task` step times out.
+
 ### Retry + task actions
 
-Task-level retry does **not** retry child jobs created by `type: task` actions. Only the top-level task retries:
+`retry:` has **no effect** on a step whose action is `type: task`, whether you set it on the step or on the `type: task` action. The step fails on the first failure of its child job. If the step has a `timeout` and the timeout expires, the step fails and the server cancels the child job. `stroem validate` gives a warning for `retry:` in both places. The warning uses the local definition of the action. For a step with `ref:` or for a library action, the action that runs can have another type: the server reads it when it creates the job (for a templated `ref:`, when the step becomes ready), and it ignores the retry budget only if that action is `type: task`.
+
+The task-level `retry:` of the child task also has no effect while that task runs as a child job: only a top-level job is retried.
+
+To retry the work that a `type: task` step does, use one of these:
+
+- **Retry on the steps of the child task.** They retry in place, inside the child job.
+- **Task-level retry on the top-level task.** When the child job fails, the `type: task` step fails. If the parent job then fails too (for example, the step has no `continue_on_failure: true`), the parent's task-level retry creates a new job of the parent task, and that job runs the `type: task` step again with a new child job. Task-level retry fires only when the job itself ends `failed`.
 
 ```yaml
 tasks:
   parent:
     retry:
-      max_attempts: 2
+      max_attempts: 2           # retries the whole parent job, child included
     flow:
       spawn-child:
-        action: run-subtask
-        # run-subtask is a type: task action
+        action: run-subtask     # a type: task action: retry here has no effect
 
       next:
         action: next-step
@@ -346,10 +358,13 @@ tasks:
 
   subtask:
     flow:
-      work: { action: do-something }
+      work:
+        action: do-something
+        retry:
+          max_attempts: 3       # retries this step inside the child job
 ```
 
-If `subtask` fails, it does **not** trigger `parent`'s retry. To retry a child job, define retry on the individual steps within `subtask`.
+If `work` fails 3 times, `subtask` fails, so `spawn-child` and `parent` fail, and `parent`'s task-level retry creates a new `parent` job.
 
 ## Limits and Constraints
 

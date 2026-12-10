@@ -34,7 +34,8 @@ pub(crate) fn retry_log_line(step_name: &str, outcome: &stroem_db::FailOutcome) 
 ///
 /// `retry_attempt` is 0 for the initial execution and `max_retries` counts
 /// retries only (`RetryConfig.max_attempts`), so both sides of the slash are
-/// converted to execution counts: `retry_attempt + 1` of `max_retries + 1`.
+/// converted to execution counts: `retry_attempt + 1` of `max_retries + 1`,
+/// in `i64` (an action's unchecked `retry:` can store `i32::MAX`).
 /// This matches the UI step timeline (`attempt N/M`).
 pub(crate) fn step_retry_message(
     step_name: &str,
@@ -45,8 +46,8 @@ pub(crate) fn step_retry_message(
     format!(
         "[retry] Step '{}' attempt {}/{} failed, retrying in {}s",
         step_name,
-        retry_attempt + 1,
-        max_retries + 1,
+        i64::from(retry_attempt) + 1,
+        i64::from(max_retries) + 1,
         delay_secs,
     )
 }
@@ -60,8 +61,8 @@ pub(crate) fn step_retries_exhausted_message(
     format!(
         "[retry] Step '{}' retries exhausted ({}/{})",
         step_name,
-        retry_attempt + 1,
-        max_retries + 1,
+        i64::from(retry_attempt) + 1,
+        i64::from(max_retries) + 1,
     )
 }
 
@@ -74,8 +75,8 @@ fn task_retry_message(
 ) -> String {
     format!(
         "[retry] Task attempt {}/{} failed, retrying as job {} (in {}s)",
-        retry_attempt + 1,
-        max_retries + 1,
+        i64::from(retry_attempt) + 1,
+        i64::from(max_retries) + 1,
         retry_job_id,
         delay_secs,
     )
@@ -278,6 +279,22 @@ mod tests {
     // excludes the initial execution: max 2 ⇒ 3 executions. Every message
     // counts EXECUTIONS on both sides of the slash, matching the UI timeline's
     // `attempt {retry_attempt + 1}/{max_retries + 1}`.
+    /// An action's `retry:` is not range-checked, so `max_retries` can be
+    /// `i32::MAX` (`retry_cols` saturates): the execution count must not
+    /// overflow.
+    #[test]
+    fn retry_messages_do_not_overflow_at_i32_max() {
+        assert_eq!(
+            step_retry_message("run", 0, i32::MAX, 1),
+            "[retry] Step 'run' attempt 1/2147483648 failed, retrying in 1s"
+        );
+        assert_eq!(
+            step_retries_exhausted_message("run", i32::MAX, i32::MAX),
+            "[retry] Step 'run' retries exhausted (2147483648/2147483648)"
+        );
+        assert!(task_retry_message(i32::MAX, i32::MAX, Uuid::nil(), 0).contains("2147483648"));
+    }
+
     #[test]
     fn retry_messages_count_executions_consistently() {
         // First execution (retry_attempt 0) failed, 2 retries allowed ⇒ 1 of 3.

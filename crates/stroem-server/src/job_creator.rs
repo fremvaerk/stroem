@@ -887,7 +887,13 @@ pub(crate) fn build_step(
     let required_ability = compute_required_ability(action);
     let required_tags = compute_required_tags(action);
     let runner = derive_runner(action);
-    let retry = retry_cols(resolve_step_retry_config(flow_step, action).as_ref());
+    // `retry:` has no effect on a `type: task` step: its row carries no budget
+    // (`JobStepRepo::fail_or_retry` also refuses rows written before this).
+    let retry = if action.action_type == "task" {
+        retry_cols(None)
+    } else {
+        retry_cols(resolve_step_retry_config(flow_step, action).as_ref())
+    };
 
     NewJobStep {
         job_id,
@@ -939,7 +945,9 @@ fn for_each_text(flow_step: &FlowStep) -> Option<String> {
 }
 
 /// The four retry columns. `max_attempts` counts executions; the column counts
-/// retries, so it stores `max_attempts - 1` (validation: `max_attempts >= 1`).
+/// retries, so it stores `max_attempts - 1`. Validation range-checks step- and
+/// task-level `retry:` but not an action's, so both values saturate instead of
+/// panicking (`max_attempts: 0` → no retry).
 struct RetryCols {
     max_retries: Option<i32>,
     backoff_secs: Option<i32>,
@@ -950,9 +958,8 @@ struct RetryCols {
 fn retry_cols(retry: Option<&RetryConfig>) -> RetryCols {
     RetryCols {
         max_retries: retry
-            .map(|r| i32::try_from(r.max_attempts - 1).expect("max_attempts fits i32")),
-        backoff_secs: retry
-            .map(|r| i32::try_from(r.delay.as_secs()).expect("retry delay fits i32")),
+            .map(|r| i32::try_from(r.max_attempts.saturating_sub(1)).unwrap_or(i32::MAX)),
+        backoff_secs: retry.map(|r| i32::try_from(r.delay.as_secs()).unwrap_or(i32::MAX)),
         strategy: retry.map(|r| {
             if r.backoff == BackoffStrategy::Exponential {
                 "exponential".to_string()
@@ -1805,6 +1812,67 @@ mod tests {
     use super::*;
     use serde_json::json;
     use std::collections::HashMap;
+
+    fn step_row(action_yaml: &str, step_yaml: &str) -> NewJobStep {
+        let action: ActionDef = serde_yaml::from_str(action_yaml).unwrap();
+        let flow_step: FlowStep = serde_yaml::from_str(step_yaml).unwrap();
+        build_step(
+            Uuid::nil(),
+            "s",
+            "a".to_string(),
+            &flow_step,
+            &action,
+            None,
+            StepStatus::Ready,
+            JobDefaults::default(),
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    /// `retry:` has no effect on a `type: task` step, so its row carries no
+    /// retry budget, from the step or from the action.
+    #[test]
+    fn build_step_writes_no_retry_budget_for_a_task_action() {
+        let row = step_row(
+            "{ type: task, task: child, retry: { max_attempts: 3 } }",
+            "{ action: a, retry: { max_attempts: 2, delay: 5s, backoff: exponential, jitter: true } }",
+        );
+        assert_eq!(row.max_retries, None);
+        assert_eq!(row.retry_backoff_secs, None);
+        assert_eq!(row.retry_strategy, None);
+        assert!(!row.retry_jitter);
+
+        let row = step_row(
+            "{ type: script, script: 'true' }",
+            "{ action: a, retry: { max_attempts: 2, delay: 5s } }",
+        );
+        assert_eq!(row.max_retries, Some(1), "other types keep it");
+        assert_eq!(row.retry_backoff_secs, Some(5));
+    }
+
+    /// An action-level `retry:` is not range-checked by validation, so
+    /// creation must not panic on one: `max_attempts: 0` means no retry.
+    #[test]
+    fn retry_cols_saturate_out_of_range_values() {
+        let cols = retry_cols(Some(&RetryConfig {
+            max_attempts: 0,
+            delay: stroem_common::duration::HumanDuration(u64::MAX),
+            backoff: BackoffStrategy::Fixed,
+            jitter: false,
+        }));
+        assert_eq!(cols.max_retries, Some(0));
+        assert_eq!(cols.backoff_secs, Some(i32::MAX));
+        let cols = retry_cols(Some(&RetryConfig {
+            max_attempts: u32::MAX,
+            delay: stroem_common::duration::HumanDuration(1),
+            backoff: BackoffStrategy::Fixed,
+            jitter: false,
+        }));
+        assert_eq!(cols.max_retries, Some(i32::MAX));
+    }
 
     #[test]
     fn apply_replay_fields_copies_the_source_value_whole() {

@@ -156,6 +156,16 @@ pub struct StalledPinnedJob {
     pub revision: Option<String>,
 }
 
+/// A live `type: task` child whose parent step is no longer `running`
+/// ([`JobRepo::list_orphaned_task_children`]).
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct OrphanedTaskChild {
+    pub child_job_id: Uuid,
+    pub parent_job_id: Uuid,
+    pub parent_step_name: String,
+    pub parent_step_status: String,
+}
+
 /// Aggregate duration statistics over a window of completed jobs.
 ///
 /// `sample_size` is the row count behind the percentiles. Callers should treat
@@ -1085,6 +1095,33 @@ impl JobRepo {
         Ok(result.rows_affected() > 0)
     }
 
+    /// Live (`pending`/`running`) `type: task` children whose parent step is
+    /// no longer `running` — a timeout failed it, or the child was inserted
+    /// after that — at most `limit`, oldest first. Recovery cancels them.
+    /// `agent_tool` children are not listed: an agent step's tool children
+    /// are not its own execution.
+    pub async fn list_orphaned_task_children(
+        pool: &PgPool,
+        limit: i64,
+    ) -> Result<Vec<OrphanedTaskChild>> {
+        sqlx::query_as::<_, OrphanedTaskChild>(
+            "SELECT c.job_id AS child_job_id, c.parent_job_id AS parent_job_id, \
+                    c.parent_step_name AS parent_step_name, s.status AS parent_step_status \
+             FROM job c \
+             JOIN job_step s ON s.job_id = c.parent_job_id AND s.step_name = c.parent_step_name \
+             WHERE c.parent_job_id IS NOT NULL \
+               AND c.status IN ('pending', 'running') \
+               AND c.source_type = 'task' \
+               AND s.status <> 'running' \
+             ORDER BY c.created_at, c.job_id \
+             LIMIT $1",
+        )
+        .bind(limit)
+        .fetch_all(pool)
+        .await
+        .context("list orphaned task children")
+    }
+
     /// Get active child jobs for a parent job (for recursive cancellation)
     pub async fn get_child_jobs(pool: &PgPool, parent_job_id: Uuid) -> Result<Vec<JobRow>> {
         let jobs = sqlx::query_as::<_, JobRow>(concat!(
@@ -1532,7 +1569,10 @@ impl JobRepo {
     /// `retry_of_job_id` FK then rejected the insert. The redundant `created_at`
     /// bound keeps the scan on its index (`completed_at >= created_at`).
     ///
-    /// Only considers jobs with status `completed`, `failed`, `cancelled` or `skipped`.
+    /// Only considers jobs with status `completed`, `failed`, `cancelled` or `skipped`,
+    /// and never one with a live (`pending`/`running`) child: deleting it would
+    /// detach the child (`parent_job_id` → NULL), and recovery could no longer
+    /// find it as an orphaned `type: task` child.
     /// Callers should loop until an empty result is returned to process all matching rows.
     pub async fn get_old_terminal_jobs(
         pool: &PgPool,
@@ -1544,6 +1584,9 @@ impl JobRepo {
              WHERE status IN ('completed', 'failed', 'cancelled', 'skipped') \
                AND created_at < NOW() - make_interval(secs => $1::double precision) \
                AND COALESCE(completed_at, created_at) < NOW() - make_interval(secs => $1::double precision) \
+               AND NOT EXISTS ( \
+                   SELECT 1 FROM job c \
+                   WHERE c.parent_job_id = job.job_id AND c.status IN ('pending', 'running')) \
              LIMIT $2",
         )
         .bind(retention_days * 86400.0)

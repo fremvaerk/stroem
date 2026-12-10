@@ -183,6 +183,11 @@ async fn sweep(state: &AppState) -> Result<()> {
         }
     }
 
+    // Phase 2.1: cancel the live child job of every `type: task` step that is
+    // no longer `running` (a timeout above, or an earlier one whose cleanup
+    // was lost).
+    cancel_orphaned_task_children(state, StalledSweepBounds::default()).await;
+
     // Phase 2.5: Fail suspended approval steps that exceeded their timeout
     let timed_out_suspended = JobStepRepo::get_timed_out_suspended_steps(&state.pool).await?;
     for step_info in &timed_out_suspended {
@@ -311,6 +316,58 @@ async fn sweep(state: &AppState) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Phase 2.1: cancel every live `type: task` child whose parent step is no
+/// longer `running`, through the ordinary cancellation path. A step timeout
+/// (Phase 2) fails the step but leaves its child running; this phase stops
+/// it. It is a phase of its own, not part of the timeout, so a cleanup lost
+/// to a leader restart or a failed call is done by the next sweep, and so is
+/// a child that dispatch inserted after the timeout had failed its step.
+///
+/// Order: the step is failed FIRST (Phase 2). A child cancelled while its
+/// step is still `running` settles the step `cancelled` through propagation,
+/// and the timeout would no longer apply. After it, the child's own terminal
+/// handling leaves the step as it is (`Settlement::propagate` writes only a
+/// `running` step). `agent_tool` children are not listed. A failed listing is
+/// logged and the sweep continues.
+///
+/// Bounded like Phase 4.5 ([`StalledSweepBounds`]): each cancellation runs
+/// `advance`, which can wait on a cold pin, so at most `max_jobs` per sweep
+/// and no new one once `budget` is spent (the first always runs). No cursor:
+/// a cancelled child leaves the listing, so the next sweep starts with the
+/// rest.
+pub async fn cancel_orphaned_task_children(state: &AppState, bounds: StalledSweepBounds) {
+    let orphans = match JobRepo::list_orphaned_task_children(&state.pool, bounds.max_jobs).await {
+        Ok(rows) => rows,
+        Err(e) => {
+            tracing::error!("Failed to list orphaned task children: {:#}", e);
+            return;
+        }
+    };
+    let started = std::time::Instant::now();
+    for (i, orphan) in orphans.iter().enumerate() {
+        if i > 0 && started.elapsed() >= bounds.budget {
+            break;
+        }
+        state.background_tasks.recovery_beat.beat();
+        tracing::warn!(
+            "Cancelling child job {} of step '{}/{}' ({})",
+            orphan.child_job_id,
+            orphan.parent_job_id,
+            orphan.parent_step_name,
+            orphan.parent_step_status
+        );
+        // Tracing only, never the child's job log: the child can finish and
+        // archive its log after the listing, and a late line would reopen it.
+        if let Err(e) = state.settlement().cancel(orphan.child_job_id).await {
+            tracing::error!(
+                "Failed to cancel orphaned child job {}: {:#}",
+                orphan.child_job_id,
+                e
+            );
+        }
+    }
 }
 
 /// Phase 4.5 (git-refs spec § 7.3, R7): `advance` every non-terminal pinned

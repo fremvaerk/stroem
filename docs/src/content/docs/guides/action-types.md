@@ -387,12 +387,14 @@ When the `deploy` task's `cleanup` step becomes ready, the server creates a chil
 - Self-referencing tasks are rejected at validation time (with `ref`, the same task at another commit is allowed)
 - Maximum nesting depth of 10 levels prevents infinite recursion
 - Input templates are rendered server-side before creating the child job
+- `retry` has no effect, on the action or on a step that uses it (validation warns, based on the local action definition). See [Retry + task actions](/guides/retry/#retry--task-actions)
 
 ### Parent-child relationship
 
 - Child jobs track their parent via `parent_job_id` and `parent_step_name`
 - When a child completes, the parent step is marked completed with the child's output
 - When a child fails, the parent step is marked as failed
+- When the parent step's `timeout` expires, the step fails and the server cancels the child job; a child result that arrives after the step failed or was cancelled does not change the step
 - The parent's orchestrator runs after child completion, promoting downstream steps
 - The job detail's step view lists every child job created for the step (`child_jobs`), newest first
 - A child job's detail page links back under its title — **child of `<parent>` at step `<step>`** — and `GET /api/jobs/{id}` returns both `parent_job_id` and `parent_step_name`
