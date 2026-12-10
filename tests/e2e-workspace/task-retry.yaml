@@ -1,0 +1,46 @@
+# Task step retry (spec 2026-12-09-task-step-retry-design.md): `retry:` on a
+# `type: task` step. The child fails on its first run (no marker file yet)
+# and passes on the second, so the step retries once with a new child job.
+actions:
+  flaky:
+    type: script
+    runner: local
+    input:
+      marker: { type: string, required: true }
+    script: |
+      M="/tmp/stroem-e2e-task-retry-{{ input.marker }}"
+      if [ ! -f "$M" ]; then
+        touch "$M"
+        echo "FLAKY_FIRST_RUN"
+        exit 1
+      fi
+      echo "FLAKY_SECOND_RUN"
+      echo 'OUTPUT: {"ok": "yes"}'
+
+  call-flaky:
+    type: task
+    task: flaky-child
+
+tasks:
+  flaky-child:
+    mode: distributed
+    input:
+      marker: { type: string, required: true }
+    flow:
+      run:
+        action: flaky
+        input:
+          marker: "{{ input.marker }}"
+
+  task-retry:
+    mode: distributed
+    input:
+      marker: { type: string, required: true }
+    flow:
+      call:
+        action: call-flaky
+        input:
+          marker: "{{ input.marker }}"
+        retry:
+          max_attempts: 2
+          delay: "1s"

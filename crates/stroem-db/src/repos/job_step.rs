@@ -9,7 +9,17 @@ use uuid::Uuid;
 /// `concat!` it into a `&'static str`, which sqlx accepts as SQL directly.
 macro_rules! step_columns {
     () => {
-        "job_id, step_name, action_name, action_type, action_image, action_spec, input, output, status, worker_id, started_at, completed_at, error_message, required_ability, required_tags, runner, timeout_secs, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, agent_state, suspended_at, retry_attempt, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, retry_history, retry_at, action_workspace, action_revision, carried_over, skip_reason, action_ref, task_workspace, task_ref, task_revision, pin_releases, ref_template"
+        "job_id, step_name, action_name, action_type, action_image, action_spec, input, output, status, worker_id, started_at, completed_at, error_message, required_ability, required_tags, runner, timeout_secs, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, agent_state, suspended_at, retry_attempt, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, retry_history, retry_at, action_workspace, action_revision, carried_over, skip_reason, action_ref, task_workspace, task_ref, task_revision, pin_releases, ref_template, input_template"
+    };
+}
+
+/// The **due** rule of a `type: task` dispatch (spec 2026-12-09 § 4.2): a
+/// row at attempt 0 is always due (its `retry_at` can only come from a
+/// task-level retry job's delay, which task rows do not honour); a retried
+/// row is due once its deadline has passed, on the database clock.
+macro_rules! task_due {
+    () => {
+        "(retry_attempt = 0 OR retry_at IS NULL OR retry_at <= clock_timestamp())"
     };
 }
 
@@ -82,6 +92,12 @@ pub struct JobStepRow {
     /// The `ref:` template of a flow step created deferred (spec
     /// 2026-10-15 § 5.1). Kept after resolution, for display.
     pub ref_template: Option<String>,
+    /// The step's input at row creation (migration 056), written for every
+    /// `type: task` row and every deferred row. A `type: task` row with a
+    /// template is eligible for retry (a row an older release created has
+    /// none); dispatch renders `COALESCE(input_template, input)` (spec
+    /// 2026-12-09 § 4.3).
+    pub input_template: Option<JsonValue>,
 }
 
 impl JobStepRow {
@@ -132,6 +148,7 @@ impl JobStepRow {
             task_revision: None,
             pin_releases: 0,
             ref_template: None,
+            input_template: None,
         }
     }
 }
@@ -177,6 +194,8 @@ pub struct NewJobStep {
     pub task_revision: Option<String>,
     /// See [`JobStepRow::ref_template`].
     pub ref_template: Option<String>,
+    /// See [`JobStepRow::input_template`].
+    pub input_template: Option<JsonValue>,
 }
 
 /// Bind parameters for a single row in the batch INSERT inside [`JobStepRepo::create_steps_tx`].
@@ -214,6 +233,7 @@ struct StepInsertRow {
     task_ref: Option<String>,
     task_revision: Option<String>,
     ref_template: Option<String>,
+    input_template: Option<JsonValue>,
 }
 
 /// A stale running step with its job info for recovery.
@@ -226,6 +246,15 @@ pub struct StaleStepInfo {
     /// recovery phase selected (`ClaimIdentity`, spec § 7.2). `None` for
     /// rows that are not running (suspended, ready).
     pub started_at: Option<DateTime<Utc>>,
+    /// The row's attempt when it was selected. Recovery's step-timeout phase
+    /// passes it for a `type: task` row (`TaskFailure`, spec 2026-12-09
+    /// § 4.4). Only `get_timed_out_steps` selects it; 0 elsewhere.
+    #[sqlx(default)]
+    pub retry_attempt: i32,
+    /// The row's action type. Only `get_timed_out_steps` selects it; empty
+    /// elsewhere.
+    #[sqlx(default)]
+    pub action_type: String,
 }
 
 impl StaleStepInfo {
@@ -286,6 +315,11 @@ pub struct Seed {
     pub skip_reason: Option<String>,
 }
 
+/// Rows per `INSERT` statement in [`JobStepRepo::create_steps_tx`]. At 31
+/// bound parameters a row, 1 000 rows stay well below Postgres's 65 535
+/// bind-parameter limit (spec 2026-12-09 § 4.3, "Batch insert capacity").
+pub const STEP_INSERT_CHUNK: usize = 1000;
+
 /// Repository for job step operations
 pub struct JobStepRepo;
 
@@ -304,6 +338,25 @@ pub enum FailOutcome {
         max: i32,
         delay_secs: u64,
     },
+}
+
+/// Why a `type: task` step failed, for [`JobStepRepo::fail_or_retry_task`]
+/// (spec 2026-12-09 § 4.4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TaskFailCause {
+    /// The current child job ended `failed`.
+    ChildFailed,
+    /// The step timed out (recovery Phase 2).
+    Timeout,
+}
+
+/// A `type: task` step failure and the attempt it belongs to: the child's
+/// attempt (`COALESCE(parent_step_attempt, 0)`) or the attempt recovery
+/// selected. A row at another attempt is `NotApplied`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TaskFailure {
+    pub attempt: i32,
+    pub cause: TaskFailCause,
 }
 
 /// Who holds a claim: the worker and the `started_at` the claim SQL wrote.
@@ -346,17 +399,41 @@ pub enum ReleaseOutcome {
 impl JobStepRepo {
     /// Create steps for a job (batch insert)
     pub async fn create_steps(pool: &PgPool, steps: &[NewJobStep]) -> Result<()> {
-        Self::create_steps_tx(pool, steps).await
+        let mut tx = pool.begin().await.context("begin create_steps")?;
+        Self::create_steps_tx(&mut tx, steps).await?;
+        tx.commit().await.context("commit create_steps")?;
+        Ok(())
     }
 
-    /// Create steps for a job, accepting a generic executor.
+    /// Create steps for a job on one connection, in statements of at most
+    /// [`STEP_INSERT_CHUNK`] rows.
     ///
-    /// Use this variant inside transactions. The `pool`-based [`create_steps`]
-    /// delegates here.
-    pub async fn create_steps_tx<'e, E>(executor: E, steps: &[NewJobStep]) -> Result<()>
-    where
-        E: sqlx::Executor<'e, Database = sqlx::Postgres>,
-    {
+    /// Use this variant inside a transaction, so a failure in a later
+    /// statement leaves no row. The `pool`-based [`create_steps`] opens one.
+    pub async fn create_steps_tx(
+        conn: &mut sqlx::PgConnection,
+        steps: &[NewJobStep],
+    ) -> Result<()> {
+        Self::create_steps_tx_with(conn, steps, &mut || {}).await
+    }
+
+    /// [`Self::create_steps_tx`] that calls `on_chunk` before each statement,
+    /// so a caller can record progress per statement (the server's retry
+    /// loop heartbeat).
+    pub async fn create_steps_tx_with(
+        conn: &mut sqlx::PgConnection,
+        steps: &[NewJobStep],
+        on_chunk: &mut (dyn FnMut() + Send),
+    ) -> Result<()> {
+        for chunk in steps.chunks(STEP_INSERT_CHUNK) {
+            on_chunk();
+            Self::insert_steps_chunk(&mut *conn, chunk).await?;
+        }
+        Ok(())
+    }
+
+    /// One `INSERT` statement for at most [`STEP_INSERT_CHUNK`] rows.
+    async fn insert_steps_chunk(conn: &mut sqlx::PgConnection, steps: &[NewJobStep]) -> Result<()> {
         if steps.is_empty() {
             return Ok(());
         }
@@ -364,13 +441,13 @@ impl JobStepRepo {
         // Build a batch insert query
         let mut query = String::from(
             r#"
-            INSERT INTO job_step (job_id, step_name, action_name, action_type, action_image, action_spec, input, status, required_ability, required_tags, runner, timeout_secs, ready_at, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, action_workspace, action_revision, action_ref, task_workspace, task_ref, task_revision, ref_template)
+            INSERT INTO job_step (job_id, step_name, action_name, action_type, action_image, action_spec, input, status, required_ability, required_tags, runner, timeout_secs, ready_at, when_condition, for_each_expr, loop_source, loop_index, loop_total, loop_item, max_retries, retry_backoff_secs, retry_strategy, retry_jitter, action_workspace, action_revision, action_ref, task_workspace, task_ref, task_revision, ref_template, input_template)
             VALUES
             "#,
         );
 
         let mut rows: Vec<StepInsertRow> = Vec::new();
-        let cols_per_row = 30;
+        let cols_per_row = 31;
         for (i, step) in steps.iter().enumerate() {
             if i > 0 {
                 query.push_str(", ");
@@ -421,6 +498,7 @@ impl JobStepRepo {
                 task_ref: step.task_ref.clone(),
                 task_revision: step.task_revision.clone(),
                 ref_template: step.ref_template.clone(),
+                input_template: step.input_template.clone(),
             });
         }
 
@@ -457,10 +535,11 @@ impl JobStepRepo {
                 .bind(row.task_workspace)
                 .bind(row.task_ref)
                 .bind(row.task_revision)
-                .bind(row.ref_template);
+                .bind(row.ref_template)
+                .bind(row.input_template);
         }
 
-        q.execute(executor)
+        q.execute(&mut *conn)
             .await
             .context("Failed to create job steps")?;
         Ok(())
@@ -758,38 +837,83 @@ impl JobStepRepo {
         Ok(())
     }
 
-    /// The dispatch claim of a `type: task` step: `ready` → `running`, only
-    /// while the step's task stamp (`task_workspace`, `task_ref`,
-    /// `task_revision`) is `task_pin` — `None` means unstamped. Returns
-    /// whether this caller won. A dispatcher that loses (another one claimed
-    /// or failed the step, or stamped a pin after this one resolved without
-    /// one) must not create a child.
-    pub async fn claim_task_dispatch(
-        pool: &PgPool,
+    /// The database clock (`clock_timestamp()`): the task dispatch pass reads
+    /// it once and compares a row's `retry_at` against it (task step retry
+    /// spec § 4.2), on the clock that `fail_or_retry` and the claim use.
+    pub async fn db_clock(pool: &PgPool) -> Result<DateTime<Utc>> {
+        let (now,): (DateTime<Utc>,) = sqlx::query_as("SELECT clock_timestamp()")
+            .fetch_one(pool)
+            .await
+            .context("read the database clock")?;
+        Ok(now)
+    }
+
+    /// The dispatch claim of a `type: task` step inside the child's creation
+    /// transaction (spec 2026-12-09 § 4.2), before the child's `INSERT`:
+    ///
+    /// 1. the parent job `FOR SHARE`; not `pending`/`running` → `false`;
+    /// 2. `ready` → `running` with `started_at = clock_timestamp()` (not the
+    ///    transaction's start: a claim that waited on the parent lock must not
+    ///    start its step timeout early) and `input = display_input`, only
+    ///    while the task stamp is `task_pin`, the row is at
+    ///    `observed_attempt` and it is due.
+    ///
+    /// `false` = lost: the caller rolls back and creates nothing.
+    pub async fn claim_task_dispatch_tx(
+        conn: &mut sqlx::PgConnection,
         job_id: Uuid,
         step_name: &str,
         task_pin: Option<(&str, &str, &str)>,
+        observed_attempt: i32,
+        display_input: &JsonValue,
     ) -> Result<bool> {
+        if !Self::lock_live_parent(&mut *conn, job_id).await? {
+            return Ok(false);
+        }
         let (workspace, git_ref, commit) = match task_pin {
             Some((w, r, c)) => (Some(w), Some(r), Some(c)),
             None => (None, None, None),
         };
-        let r = sqlx::query(
-            "UPDATE job_step SET status = 'running', started_at = NOW() \
+        let r = sqlx::query(concat!(
+            "UPDATE job_step SET status = 'running', started_at = clock_timestamp(), input = $6 \
              WHERE job_id = $1 AND step_name = $2 AND status = 'ready' \
                AND task_workspace IS NOT DISTINCT FROM $3 \
                AND task_ref IS NOT DISTINCT FROM $4 \
-               AND task_revision IS NOT DISTINCT FROM $5",
-        )
+               AND task_revision IS NOT DISTINCT FROM $5 \
+               AND retry_attempt = $7 AND ",
+            task_due!()
+        ))
         .bind(job_id)
         .bind(step_name)
         .bind(workspace)
         .bind(git_ref)
         .bind(commit)
-        .execute(pool)
+        .bind(display_input)
+        .bind(observed_attempt)
+        .execute(&mut *conn)
         .await
         .context("claim task step for dispatch")?;
         Ok(r.rows_affected() == 1)
+    }
+
+    /// A task-level retry job's delay (`create_retry_job`): every `ready` row
+    /// of `job_id` waits `delay_secs` from now, on the database clock. A row
+    /// that already has a later deadline keeps it (`GREATEST`, spec
+    /// 2026-12-09 § 4.9): a root task step whose first child failed fast
+    /// keeps its own step delay. Returns the rows written.
+    pub async fn delay_ready_steps(pool: &PgPool, job_id: Uuid, delay_secs: u64) -> Result<u64> {
+        let r = sqlx::query(
+            "UPDATE job_step \
+             SET retry_at = GREATEST(retry_at, \
+                                     clock_timestamp() + make_interval(secs => $2::double precision)) \
+             WHERE job_id = $1 AND status = 'ready'",
+        )
+        .bind(job_id)
+        .bind(delay_secs as f64)
+        .execute(pool)
+        .await
+        .context("Failed to set retry_at on retry job steps")?;
+        Ok(r.rows_affected())
     }
 
     /// Cancel running server-managed steps (for_each placeholders, type:task steps).
@@ -857,56 +981,44 @@ impl JobStepRepo {
         Ok(())
     }
 
-    /// [`Self::mark_completed`], only while the step is `running`. Returns
-    /// whether it wrote. A child job's result settles its `type: task` step
-    /// through this: a step that already left `running` (a timeout failed
-    /// it, a cancellation cancelled it) is not overwritten by a stale child.
+    /// [`Self::mark_completed`], only while the step is `running` at
+    /// `child_attempt`. Returns whether it wrote. A child job's result
+    /// settles its `type: task` step through this: a step that already left
+    /// `running` (a timeout failed it, a cancellation cancelled it) or runs a
+    /// later attempt (spec 2026-12-09 § 4.5) is not overwritten by a stale
+    /// child. `child_attempt` is `COALESCE(parent_step_attempt, 0)`.
     pub async fn mark_completed_if_running(
         pool: &PgPool,
         job_id: Uuid,
         step_name: &str,
         output: Option<JsonValue>,
+        child_attempt: i32,
     ) -> Result<bool> {
         let r = sqlx::query(
             "UPDATE job_step SET status = 'completed', output = $1, completed_at = NOW() \
-             WHERE job_id = $2 AND step_name = $3 AND status = 'running'",
+             WHERE job_id = $2 AND step_name = $3 AND status = 'running' \
+               AND retry_attempt = $4",
         )
         .bind(output)
         .bind(job_id)
         .bind(step_name)
+        .bind(child_attempt)
         .execute(pool)
         .await
         .context("Failed to mark running step as completed")?;
         Ok(r.rows_affected() == 1)
     }
 
-    /// [`Self::mark_failed`], only while the step is `running`. Returns
-    /// whether it wrote. See [`Self::mark_completed_if_running`].
-    pub async fn mark_failed_if_running(
-        pool: &PgPool,
-        job_id: Uuid,
-        step_name: &str,
-        error: &str,
-    ) -> Result<bool> {
-        let r = sqlx::query(
-            "UPDATE job_step SET status = 'failed', error_message = $1, completed_at = NOW() \
-             WHERE job_id = $2 AND step_name = $3 AND status = 'running'",
-        )
-        .bind(error)
-        .bind(job_id)
-        .bind(step_name)
-        .execute(pool)
-        .await
-        .context("Failed to mark running step as failed")?;
-        Ok(r.rows_affected() == 1)
-    }
-
     /// A `type: task` dispatch failure, fenced like
-    /// [`Self::claim_task_dispatch`]: written only while the step is
+    /// [`Self::claim_task_dispatch_tx`]: written only while the step is
     /// `expected` AND its task stamp is `task_pin` (`None` = unstamped).
     /// Returns whether it wrote. Dispatch passes `Ready` before its claim and
     /// `Running` after it, so a dispatcher that lost the claim, or that
     /// resolved before another one stamped a pin, cannot fail the step.
+    /// It also writes only at `observed_attempt`, while the row is due, and
+    /// while the parent job is live (spec 2026-12-09 § 4.2): a dispatcher
+    /// that stalled while the row moved on, or lost its parent to a cancel,
+    /// writes nothing.
     pub async fn fail_task_dispatch(
         pool: &PgPool,
         job_id: Uuid,
@@ -914,18 +1026,26 @@ impl JobStepRepo {
         error: &str,
         expected: StepStatus,
         task_pin: Option<(&str, &str, &str)>,
+        observed_attempt: i32,
     ) -> Result<bool> {
         let (workspace, git_ref, commit) = match task_pin {
             Some((w, r, c)) => (Some(w), Some(r), Some(c)),
             None => (None, None, None),
         };
-        let r = sqlx::query(
+        let mut tx = pool.begin().await.context("begin fail_task_dispatch")?;
+        if !Self::lock_live_parent(&mut tx, job_id).await? {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        let r = sqlx::query(concat!(
             "UPDATE job_step SET status = 'failed', error_message = $1, completed_at = NOW() \
              WHERE job_id = $2 AND step_name = $3 AND status = $4 \
                AND task_workspace IS NOT DISTINCT FROM $5 \
                AND task_ref IS NOT DISTINCT FROM $6 \
-               AND task_revision IS NOT DISTINCT FROM $7",
-        )
+               AND task_revision IS NOT DISTINCT FROM $7 \
+               AND retry_attempt = $8 AND ",
+            task_due!()
+        ))
         .bind(error)
         .bind(job_id)
         .bind(step_name)
@@ -933,10 +1053,26 @@ impl JobStepRepo {
         .bind(workspace)
         .bind(git_ref)
         .bind(commit)
-        .execute(pool)
+        .bind(observed_attempt)
+        .execute(&mut *tx)
         .await
         .context("Failed to mark step as failed")?;
+        tx.commit().await.context("commit fail_task_dispatch")?;
         Ok(r.rows_affected() == 1)
+    }
+
+    /// Lock the parent job `FOR SHARE` in `conn`'s transaction and report
+    /// whether it is live (`pending`/`running`). Every task-dispatch write
+    /// takes it first (lock order parent job → parent step → child job,
+    /// spec 2026-12-09 § 4.2), so it serialises with `JobRepo::cancel`.
+    async fn lock_live_parent(conn: &mut sqlx::PgConnection, job_id: Uuid) -> Result<bool> {
+        let status: Option<String> =
+            sqlx::query_scalar("SELECT status FROM job WHERE job_id = $1 FOR SHARE")
+                .bind(job_id)
+                .fetch_optional(&mut *conn)
+                .await
+                .context("lock parent job for task dispatch")?;
+        Ok(matches!(status.as_deref(), Some("pending" | "running")))
     }
 
     /// Record a step failure and decide its retry in ONE transaction, so a row
@@ -967,6 +1103,63 @@ impl JobStepRepo {
         expected: &[StepStatus],
         delay_for: impl FnOnce(&JobStepRow) -> u64,
         expected_claim: Option<ClaimIdentity>,
+    ) -> Result<FailOutcome> {
+        Self::fail_or_retry_inner(
+            pool,
+            job_id,
+            step_name,
+            error,
+            expected,
+            delay_for,
+            expected_claim,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::fail_or_retry`] for a `type: task` row (spec 2026-12-09
+    /// § 4.4), in the same transaction shape (job `FOR SHARE`, step
+    /// `FOR UPDATE`, then, for a timeout, the current child `FOR SHARE`: the
+    /// lock order parent job, parent step, child job).
+    ///
+    /// `NotApplied` unless the row is a `running` task row at
+    /// `task.attempt`. It retries only when all hold: the row is eligible
+    /// (`input_template IS NOT NULL`) with budget left, its job is live, and
+    /// for [`TaskFailCause::Timeout`] the current child (the child whose
+    /// `COALESCE(parent_step_attempt, 0)` is the row's attempt) is
+    /// `pending`/`running`. Otherwise the row is `failed` with
+    /// `Failed { max: None }` for a terminal or missing child.
+    pub async fn fail_or_retry_task(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+        task: TaskFailure,
+        delay_for: impl FnOnce(&JobStepRow) -> u64,
+    ) -> Result<FailOutcome> {
+        Self::fail_or_retry_inner(
+            pool,
+            job_id,
+            step_name,
+            error,
+            &[StepStatus::Running],
+            delay_for,
+            None,
+            Some(task),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fail_or_retry_inner(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+        expected: &[StepStatus],
+        delay_for: impl FnOnce(&JobStepRow) -> u64,
+        expected_claim: Option<ClaimIdentity>,
+        task: Option<TaskFailure>,
     ) -> Result<FailOutcome> {
         let mut tx = pool.begin().await.context("begin fail_or_retry")?;
 
@@ -1016,15 +1209,56 @@ impl JobStepRepo {
             }
         }
 
+        if let Some(t) = task {
+            if row.action_type != "task" || row.retry_attempt != t.attempt {
+                if let Err(e) = tx.rollback().await {
+                    tracing::debug!("fail_or_retry rollback after NotApplied: {e:#}");
+                }
+                return Ok(FailOutcome::NotApplied);
+            }
+        }
+
+        // A timeout retries only while the current child is live: a terminal
+        // child's result was not delivered (or was lost), and a missing one
+        // never started, so a successor would not replace a running attempt.
+        let current_child_live = match task {
+            Some(TaskFailure {
+                attempt,
+                cause: TaskFailCause::Timeout,
+            }) => {
+                let statuses: Vec<String> = sqlx::query_scalar(
+                    "SELECT status FROM job \
+                     WHERE parent_job_id = $1 AND parent_step_name = $2 \
+                       AND source_type = 'task' \
+                       AND COALESCE(parent_step_attempt, 0) = $3 \
+                     FOR SHARE",
+                )
+                .bind(job_id)
+                .bind(step_name)
+                .bind(attempt)
+                .fetch_all(&mut *tx)
+                .await
+                .context("lock current child for a task step timeout")?;
+                statuses.iter().any(|s| s == "pending" || s == "running")
+            }
+            _ => true,
+        };
+
         // Treated as "no retry configured" (no `[retry]` line either):
-        // * a `type: task` step — `retry:` has no effect on it; a row created
-        //   before 2026-12-09 may still carry a budget, and a reset to `ready`
-        //   would dispatch a second child while the first one still runs;
+        // * a `type: task` step, unless the failure came through
+        //   `fail_or_retry_task` for an eligible row (it has an
+        //   `input_template`, spec 2026-12-09 § 4.3) — a reset to `ready`
+        //   dispatches a new child, so only the current attempt's failure may
+        //   do it; a timeout additionally needs a live current child;
         // * a `for_each` placeholder — it has no execution of its own; its
         //   instances carry the budget and retry themselves;
         // * a step of a job that is no longer live — the kill report of a
         //   cancelled job's step must not put it back to `ready`.
-        let max_retries = if row.action_type == "task" || row.for_each_expr.is_some() || !job_live {
+        let task_may_retry = task.is_some() && row.input_template.is_some() && current_child_live;
+        let max_retries = if (row.action_type == "task" && !task_may_retry)
+            || row.for_each_expr.is_some()
+            || !job_live
+        {
             None
         } else {
             row.max_retries
@@ -1032,7 +1266,8 @@ impl JobStepRepo {
         let outcome = match max_retries {
             Some(max) if row.retry_attempt < max => {
                 let delay_secs = delay_for(&row);
-                let retry_at = Utc::now() + chrono::Duration::seconds(delay_secs as i64);
+                // `clock_timestamp()` after the locks above, on the clock a
+                // task dispatch claim compares against (spec 2026-12-09 § 4.6).
                 sqlx::query(
                     r#"
                     UPDATE job_step
@@ -1046,7 +1281,7 @@ impl JobStepRepo {
                         retry_attempt = retry_attempt + 1,
                         status = 'ready',
                         ready_at = NOW(),
-                        retry_at = $4,
+                        retry_at = clock_timestamp() + make_interval(secs => $4::double precision),
                         worker_id = NULL,
                         started_at = NULL,
                         completed_at = NULL,
@@ -1060,7 +1295,7 @@ impl JobStepRepo {
                 .bind(job_id)
                 .bind(step_name)
                 .bind(error)
-                .bind(retry_at)
+                .bind(delay_secs as f64)
                 .execute(&mut *tx)
                 .await
                 .context("schedule step retry")?;
@@ -1261,8 +1496,12 @@ impl JobStepRepo {
     /// [`Self::release_claim`], which serialises with `JobRepo::cancel`), nothing
     /// unless the job is `pending`/`running`, then the step only while it is
     /// still this lease holder's deferred `ready` row. `ready_at` restarts: the
-    /// step becomes claimable now. `status`, `input`, `timeout_secs`, `when`
-    /// and the loop columns are not touched.
+    /// step becomes claimable now. `status`, `input`, `input_template`,
+    /// `timeout_secs`, `when` and the loop columns are not touched. A row
+    /// that resolves to a `type: task` action gets the retry columns only if
+    /// it has an `input_template`: the row's creation decides, not its
+    /// resolve (a deferred row an older release created has no template;
+    /// spec 2026-12-09 § 4.10).
     pub async fn resolve_deferred_tx(
         pool: &PgPool,
         job_id: Uuid,
@@ -1281,7 +1520,10 @@ impl JobStepRepo {
             "UPDATE job_step SET \
                  action_name = $4, action_type = $5, action_image = $6, action_spec = $7, \
                  required_ability = $8, required_tags = $9, runner = $10, \
-                 max_retries = $11, retry_backoff_secs = $12, retry_strategy = $13, retry_jitter = $14, \
+                 max_retries = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $11 END, \
+                 retry_backoff_secs = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $12 END, \
+                 retry_strategy = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $13 END, \
+                 retry_jitter = CASE WHEN $5 <> 'task' OR input_template IS NOT NULL THEN $14 ELSE false END, \
                  action_workspace = $15, action_revision = $16, action_ref = $17, \
                  task_workspace = $18, task_ref = $19, task_revision = $20, \
                  ready_at = NOW(), resolve_lease_owner = NULL, resolve_lease_until = NULL \
@@ -1389,19 +1631,29 @@ impl JobStepRepo {
         workspace: &str,
         git_ref: &str,
         commit: &str,
+        observed_attempt: i32,
     ) -> Result<bool> {
-        let r = sqlx::query(
+        let mut tx = pool.begin().await.context("begin stamp_task_pin")?;
+        if !Self::lock_live_parent(&mut tx, job_id).await? {
+            tx.rollback().await.ok();
+            return Ok(false);
+        }
+        let r = sqlx::query(concat!(
             "UPDATE job_step SET task_workspace = $3, task_ref = $4, task_revision = $5 \
-             WHERE job_id = $1 AND step_name = $2 AND status = 'ready' AND task_ref IS NULL",
-        )
+             WHERE job_id = $1 AND step_name = $2 AND status = 'ready' AND task_ref IS NULL \
+               AND retry_attempt = $6 AND ",
+            task_due!()
+        ))
         .bind(job_id)
         .bind(step_name)
         .bind(workspace)
         .bind(git_ref)
         .bind(commit)
-        .execute(pool)
+        .bind(observed_attempt)
+        .execute(&mut *tx)
         .await
         .context("stamp task pin")?;
+        tx.commit().await.context("commit stamp_task_pin")?;
         Ok(r.rows_affected() == 1)
     }
 
@@ -1656,6 +1908,31 @@ impl JobStepRepo {
         Ok(())
     }
 
+    /// [`Self::mark_cancelled`] for a `type: task` child's result: only
+    /// while the step is `running` at `child_attempt` (spec 2026-12-09
+    /// § 4.5), so recovery's cancel of a stale child never cancels the next
+    /// attempt. Returns whether it wrote.
+    pub async fn mark_cancelled_for_child(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        child_attempt: i32,
+    ) -> Result<bool> {
+        let r = sqlx::query(
+            "UPDATE job_step \
+             SET status = 'cancelled', error_message = 'Job cancelled', completed_at = NOW() \
+             WHERE job_id = $1 AND step_name = $2 AND status = 'running' \
+               AND retry_attempt = $3",
+        )
+        .bind(job_id)
+        .bind(step_name)
+        .bind(child_attempt)
+        .execute(pool)
+        .await
+        .context("Failed to mark step as cancelled for its child")?;
+        Ok(r.rows_affected() == 1)
+    }
+
     /// Find running steps assigned to any of the given (stale) workers.
     pub async fn get_running_steps_for_workers(
         pool: &PgPool,
@@ -1684,7 +1961,8 @@ impl JobStepRepo {
     /// applies to each instance, and the placeholder runs for the whole loop.
     pub async fn get_timed_out_steps(pool: &PgPool) -> Result<Vec<StaleStepInfo>> {
         let rows = sqlx::query_as::<_, StaleStepInfo>(
-            "SELECT job_id, step_name, worker_id, started_at FROM job_step \
+            "SELECT job_id, step_name, worker_id, started_at, retry_attempt, action_type \
+             FROM job_step \
              WHERE status = 'running' AND timeout_secs IS NOT NULL \
                AND for_each_expr IS NULL \
                AND started_at + make_interval(secs => timeout_secs::double precision) < NOW()",

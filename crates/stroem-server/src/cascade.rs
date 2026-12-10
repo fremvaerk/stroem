@@ -252,6 +252,7 @@ fn synthetic_row(inst: &NewJobStep) -> JobStepRow {
         retry_history: Value::Array(vec![]),
         action_workspace: inst.action_workspace.clone(),
         action_revision: inst.action_revision.clone(),
+        input_template: inst.input_template.clone(),
         ..Default::default()
     }
 }
@@ -369,6 +370,16 @@ fn phase_rollup(snap: &Snapshot, task: &TaskDef) -> Vec<Change> {
     out
 }
 
+/// One render of the plan (a `when` or a `for_each`), then one unit of
+/// progress of the retry loop (task step retry spec § 4.6): a `vals` filter
+/// runs an external process, so each render can wait. The beat is a
+/// task-local heartbeat, not a database call: `run` stays pure.
+fn render_beat<T>(render: impl FnOnce() -> T) -> T {
+    let out = render();
+    crate::retry_wake::beat();
+    out
+}
+
 /// P1 (merged): cascade-skip + promote with `when`, relayed internally
 /// until stable. Spec §5: replaces the old P1-then-P2 split, which only
 /// ever gave one hop of same-pass relay and gave it asymmetrically
@@ -383,6 +394,10 @@ fn phase_promote(
     let mut all_changes = Vec::new();
     loop {
         let ctx = build_ctx(snap);
+        // One unit of progress per pass (task step retry spec § 4.6): a skip
+        // relays down a chain one step per pass, and each pass rebuilds the
+        // context. A task-local heartbeat, not a database call.
+        crate::retry_wake::beat();
         let mut batch = Vec::new();
         for r in snap
             .rows
@@ -405,19 +420,21 @@ fn phase_promote(
                         step: r.step_name.clone(),
                     }),
                     (Some(_), None) => {} // no template context: stays pending (today's behaviour)
-                    (Some(w), Some(c)) => match stroem_common::template::evaluate_condition(w, c) {
-                        Ok(true) => batch.push(Change::Promote {
-                            step: r.step_name.clone(),
-                        }),
-                        Ok(false) => batch.push(Change::Skip {
-                            step: r.step_name.clone(),
-                            reason: SkipReason::Condition,
-                        }),
-                        Err(e) => batch.push(Change::Fail {
-                            step: r.step_name.clone(),
-                            error: format!("when condition error: {:#}", e),
-                        }),
-                    },
+                    (Some(w), Some(c)) => {
+                        match render_beat(|| stroem_common::template::evaluate_condition(w, c)) {
+                            Ok(true) => batch.push(Change::Promote {
+                                step: r.step_name.clone(),
+                            }),
+                            Ok(false) => batch.push(Change::Skip {
+                                step: r.step_name.clone(),
+                                reason: SkipReason::Condition,
+                            }),
+                            Err(e) => batch.push(Change::Fail {
+                                step: r.step_name.clone(),
+                                error: format!("when condition error: {:#}", e),
+                            }),
+                        }
+                    }
                 },
             }
         }
@@ -472,7 +489,7 @@ fn phase_placeholders(
             Gate::Open => {}
         }
         if let Some(w) = &r.when_condition {
-            match stroem_common::template::evaluate_condition(w, ctx) {
+            match render_beat(|| stroem_common::template::evaluate_condition(w, ctx)) {
                 Ok(true) => {}
                 Ok(false) => {
                     out.push(Change::Skip {
@@ -491,7 +508,7 @@ fn phase_placeholders(
             }
         }
         let expr = r.for_each_expr.as_deref().unwrap_or("");
-        let items = match parse_for_each_items(expr, ctx) {
+        let items = match render_beat(|| parse_for_each_items(expr, ctx)) {
             Ok(items) => items,
             Err(e) => {
                 out.push(Change::Fail {
@@ -563,6 +580,9 @@ fn phase_placeholders(
                     // A deferred placeholder's instances are deferred too; each
                     // is resolved with its own `each` (spec 2026-10-15 § 5.4).
                     ref_template: r.ref_template.clone(),
+                    // Task step retry spec § 4.10: the placeholder's creation
+                    // decides for all its instances (template and budget).
+                    input_template: r.input_template.clone(),
                 }
             })
             .collect();
@@ -624,6 +644,8 @@ pub fn run(
     let mut passes = 0usize;
     loop {
         passes += 1;
+        // One unit of progress per fixpoint pass (spec § 4.6; task-local).
+        crate::retry_wake::beat();
         debug_assert!(passes <= bound, "cascade pass bound exceeded");
         if passes > bound {
             tracing::warn!(job_id = %job.job_id, "Cascade pass bound ({}) reached — breaking", bound);
@@ -745,6 +767,8 @@ pub async fn apply(
     let mut mark_job_running = false;
     let changes = &plan.changes;
     while i < changes.len() {
+        // One unit of progress of the retry loop (task step retry spec § 4.6).
+        crate::retry_wake::beat();
         match &changes[i] {
             Change::Promote { .. } => {
                 let mut names = Vec::new();
@@ -771,6 +795,8 @@ pub async fn apply(
                     i += 1;
                 }
                 for (reason, names) in buckets {
+                    // One statement per skip reason (spec § 4.6).
+                    crate::retry_wake::beat();
                     let n = JobStepRepo::skip_steps_tx(&mut **tx, job_id, &names, reason.as_str())
                         .await?;
                     expect_rows(n, names.len(), &names.join(","))?;
@@ -791,7 +817,9 @@ pub async fn apply(
                 // if the transition is in the same committed transaction (fix 1).
                 let n = JobStepRepo::start_placeholder_tx(&mut **tx, job_id, placeholder).await?;
                 expect_rows(n, 1, placeholder)?;
-                JobStepRepo::create_steps_tx(&mut **tx, instances).await?;
+                // A beat per insert statement (task step retry spec § 4.6).
+                JobStepRepo::create_steps_tx_with(tx, instances, &mut crate::retry_wake::beat)
+                    .await?;
                 mark_job_running = true; // zero rows allowed (R7); issued after the loop
                 a.expanded += 1;
                 i += 1;
@@ -942,6 +970,7 @@ mod tests {
             source_job_id: None,
             restart_from_step: None,
             restart_from_steps: None,
+            parent_step_attempt: None,
         }
     }
 
@@ -1727,6 +1756,41 @@ mod tests {
             assert_eq!(i.task_workspace.as_deref(), Some("billing"));
             assert_eq!(i.task_ref.as_deref(), Some("v4"));
             assert_eq!(i.task_revision.as_deref(), Some("c2"));
+        }
+    }
+
+    /// Task step retry spec § 4.3, § 4.10: an instance copies the
+    /// placeholder's input template and budget, whatever release expands the
+    /// loop.
+    #[test]
+    fn expand_instances_copy_the_input_template_and_budget() {
+        let t = task(vec![("p", fs(&[]))]);
+        let mut p = placeholder("p", "pending", "[1, 2]");
+        p.action_type = "task".into();
+        p.input_template = Some(json!({"x": "{{ each }}"}));
+        p.max_retries = Some(2);
+        p.retry_backoff_secs = Some(7);
+        let plan = run(
+            &t,
+            &job(None),
+            &[p],
+            Some(&ws()),
+            &crate::render_context::Snapshots::default(),
+        )
+        .unwrap();
+        let instances = plan
+            .changes
+            .iter()
+            .find_map(|c| match c {
+                Change::Expand { instances, .. } => Some(instances),
+                _ => None,
+            })
+            .expect("p expands");
+        assert_eq!(instances.len(), 2);
+        for i in instances {
+            assert_eq!(i.input_template, Some(json!({"x": "{{ each }}"})));
+            assert_eq!(i.max_retries, Some(2));
+            assert_eq!(i.retry_backoff_secs, Some(7));
         }
     }
 

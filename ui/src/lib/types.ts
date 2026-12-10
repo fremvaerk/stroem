@@ -158,6 +158,11 @@ export interface ChildJobRef {
   created_at: string;
   ref?: string | null;
   revision?: string | null;
+  /**
+   * The step attempt that created the child (task step retry), counted from
+   * 0; `null` for an unstamped child. Optional: older servers omit it.
+   */
+  attempt?: number | null;
 }
 
 /** A Restart or Re-run created from a job: one `derived_jobs[]` entry of job detail. */

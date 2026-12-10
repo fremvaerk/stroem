@@ -160,7 +160,7 @@ pub(crate) const INPUT_FILE_IDENTIFIER_KEYS: &[&str] = &["field", "file_id"];
 
 /// Step-entry keys that carry identifiers, timestamps or enums. `child_jobs`
 /// holds only links to child jobs (id, workspace, task name, status,
-/// timestamp), so it is skipped whole.
+/// timestamp, ref, revision, the integer `attempt`), so it is skipped whole.
 pub const STEP_IDENTIFIER_KEYS: &[&str] = &[
     "step_name",
     "action_name",

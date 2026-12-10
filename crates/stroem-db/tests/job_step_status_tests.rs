@@ -58,6 +58,7 @@ fn make_step(job_id: Uuid, step_name: &str, status: &str) -> NewJobStep {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }
 }
 
@@ -600,7 +601,7 @@ async fn test_transaction_commit_persists_child_job_and_steps() -> Result<()> {
     .await?;
 
     let steps = vec![make_step(child_id, "run", "ready")];
-    JobStepRepo::create_steps_tx(&mut *tx, &steps).await?;
+    JobStepRepo::create_steps_tx(&mut tx, &steps).await?;
 
     tx.commit().await?;
 
@@ -653,7 +654,7 @@ async fn test_transaction_rollback_discards_child_job_and_steps() -> Result<()> 
     .await?;
 
     let steps = vec![make_step(child_id, "run", "ready")];
-    JobStepRepo::create_steps_tx(&mut *tx, &steps).await?;
+    JobStepRepo::create_steps_tx(&mut tx, &steps).await?;
 
     // Verify visibility within the transaction.
     let row = sqlx::query_as::<_, (i64,)>("SELECT COUNT(*) FROM job WHERE job_id = $1")

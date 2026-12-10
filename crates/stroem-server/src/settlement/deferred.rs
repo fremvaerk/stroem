@@ -245,6 +245,9 @@ pub async fn resolve_deferred_steps_with(
     // all fail resolution needs one pass per instance.
     let mut passes = 0usize;
     loop {
+        // One unit of progress of the retry loop per pass (task step retry
+        // spec § 4.6).
+        crate::retry_wake::beat();
         let (failed_any, step_count) = resolve_pass(
             workspaces,
             pool,
@@ -290,6 +293,7 @@ async fn resolve_pass(
     let steps = JobStepRepo::get_steps_for_job(pool, job_id).await?;
     let mut failed_any = false;
     for step in &deferred {
+        crate::retry_wake::beat();
         let Some(lease) = LeaseGuard::take(pool, job_id, &step.step_name, timing).await? else {
             continue;
         };
@@ -501,6 +505,9 @@ pub(crate) async fn ref_secret_set(
         pins.insert((row.workspace, row.commit));
     }
     for (ws, commit) in pins {
+        // One unit of progress of the retry loop (spec 2026-12-09 § 4.6): a
+        // pin load can be cold.
+        crate::retry_wake::beat();
         let pinned = match workspaces.pinned_config_private(&ws, &commit).await {
             Ok(p) => p,
             Err(e) => return Ok(Err(RenderedRefError::from_error(&e, &ws))),
@@ -531,6 +538,7 @@ pub(crate) async fn select_commit(
         },
     };
     for _ in 0..3 {
+        crate::retry_wake::beat(); // a pin load per try (§ 4.6)
         let pinned = match workspaces.pinned_config_private(owner, &commit).await {
             Ok(p) => p,
             Err(e) => return Ok(Err(fail(e))),
@@ -583,6 +591,7 @@ async fn build_row(
     let ws_set = WorkspaceSet::load(workspaces, workspace_name, Some(workspace_config)).await;
     let job_pin = PinRef::of_job(job);
     for _ in 0..3 {
+        crate::retry_wake::beat(); // a row build per try, pins included (§ 4.6)
         let memo = RefMemo::from_rows(&JobRefPinRepo::list_for_job(pool, job.job_id).await?);
         let ctx = StepRowCtx {
             workspaces,
@@ -594,6 +603,10 @@ async fn build_row(
             world: &world,
             memo: &memo,
             ws_set: &ws_set,
+            // The row's creation decides, not its resolve (task step retry
+            // spec § 4.10): `resolve_deferred_tx` writes a task budget only to
+            // a row that has an input template (a deferred row an older
+            // release created has none), and never writes the template.
             defaults,
         };
         let row = match resolve_step_row(&ctx, step_name, written, StepStatus::Ready, value).await {
@@ -616,6 +629,7 @@ async fn build_row(
         }
         let mut agreed = true;
         for entry in memo.entries() {
+            crate::retry_wake::beat(); // one memo write (§ 4.6)
             let stored = JobRefPinRepo::insert_first_wins(
                 pool,
                 job.job_id,

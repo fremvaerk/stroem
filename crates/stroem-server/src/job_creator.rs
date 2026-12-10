@@ -68,7 +68,55 @@ pub enum CreationMode<'a> {
         root_job_id: Uuid,
         retry_attempt: i32,
     },
+    /// A `type: task` step's child (task step retry spec § 4.2): input is
+    /// handled exactly like `Normal`. The creation transaction first claims
+    /// the parent row ([`TaskClaim`]), then inserts the child stamped with
+    /// the claimed attempt. A lost claim is [`TaskClaimLost`]: nothing written.
+    TaskChild { claim: &'a TaskClaim },
 }
+
+/// The parent row a `type: task` child is created for, as the dispatcher
+/// observed it (task step retry spec § 4.2). The claim moves the row
+/// `ready` → `running` only while it still has this attempt, this task
+/// stamp and is due, and while the parent job is live.
+#[derive(Debug, Clone)]
+pub struct TaskClaim {
+    pub job_id: Uuid,
+    pub step_name: String,
+    pub observed_attempt: i32,
+    /// `(task_workspace, task_ref, task_revision)`, `None` when unstamped.
+    pub task_pin: Option<(String, String, String)>,
+    /// What the parent step shows as its input (bucket C when the action
+    /// owner differs from the caller), written by the claim.
+    pub display_input: serde_json::Value,
+}
+
+/// The [`TaskClaim`] was lost: another dispatcher claimed or failed the row,
+/// it moved to another attempt or is not due, or the parent job is no longer
+/// `pending`/`running`. Nothing was written; classify by `downcast_ref`.
+#[derive(Debug)]
+pub(crate) struct TaskClaimLost;
+
+impl std::fmt::Display for TaskClaimLost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "the task step's dispatch claim was lost")
+    }
+}
+
+impl std::error::Error for TaskClaimLost {}
+
+/// An error after the creation transaction committed (the compensation of a
+/// failed initialisation): the child exists, and a [`TaskClaim`] holds.
+#[derive(Debug)]
+pub(crate) struct ChildCommitted;
+
+impl std::fmt::Display for ChildCommitted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "after the child job was committed")
+    }
+}
+
+impl std::error::Error for ChildCommitted {}
 
 /// Create a job and its steps for a task in a workspace, reporting
 /// `terminal_at_creation`.
@@ -522,7 +570,9 @@ pub(crate) fn create_job_for_task_inner<'a>(
             Option<Uuid>,
             Option<stroem_db::RestartLineage<'_>>,
         ) = match &mode {
-            CreationMode::Normal | CreationMode::Retry { .. } => (None, None),
+            CreationMode::Normal | CreationMode::Retry { .. } | CreationMode::TaskChild { .. } => {
+                (None, None)
+            }
             CreationMode::Hook { source_job_id } => (Some(*source_job_id), None),
             CreationMode::Rerun {
                 source_job_id,
@@ -688,6 +738,9 @@ pub(crate) fn create_job_for_task_inner<'a>(
             defaults,
         };
         for (step_name, flow_step) in &task.flow {
+            // One unit of progress of the retry loop (task step retry spec
+            // § 4.6): pin resolution can be slow.
+            crate::retry_wake::beat();
             let status = initial_status(flow_step);
             let step = match flow_step.git_ref.as_deref().map(classify_ref) {
                 // Spec 2026-10-15 § 5.1: resolved when the step becomes ready.
@@ -699,6 +752,30 @@ pub(crate) fn create_job_for_task_inner<'a>(
 
         // Create job and steps atomically in a transaction
         let mut tx = pool.begin().await.context("Failed to begin transaction")?;
+
+        // Task step retry spec § 4.2: the parent row's claim comes first (lock
+        // order parent job, parent step, child job), in this transaction, so
+        // a stop can never leave the row `running` without a child, or a
+        // child whose row was not claimed.
+        if let CreationMode::TaskChild { claim } = &mode {
+            let pin = claim
+                .task_pin
+                .as_ref()
+                .map(|(w, r, c)| (w.as_str(), r.as_str(), c.as_str()));
+            if !JobStepRepo::claim_task_dispatch_tx(
+                &mut tx,
+                claim.job_id,
+                &claim.step_name,
+                pin,
+                claim.observed_attempt,
+                &claim.display_input,
+            )
+            .await?
+            {
+                tx.rollback().await.ok();
+                return Err(anyhow::Error::new(TaskClaimLost));
+            }
+        }
 
         let pin_cols = git_ref.map(|r| JobPinCols {
             git_ref: r.to_string(),
@@ -736,6 +813,9 @@ pub(crate) fn create_job_for_task_inner<'a>(
         )
         .await
         .context("Failed to create job")?;
+        if let CreationMode::TaskChild { claim } = &mode {
+            JobRepo::set_parent_step_attempt_tx(&mut tx, job_id, claim.observed_attempt).await?;
+        }
 
         // In the creation transaction: a refused value rolls the job back.
         if !file_values.is_empty() {
@@ -751,7 +831,8 @@ pub(crate) fn create_job_for_task_inner<'a>(
             .await?;
         }
 
-        JobStepRepo::create_steps_tx(&mut *tx, &new_steps)
+        // A beat per insert statement (task step retry spec § 4.6).
+        JobStepRepo::create_steps_tx_with(&mut tx, &new_steps, &mut crate::retry_wake::beat)
             .await
             .context("Failed to create job steps")?;
 
@@ -788,6 +869,25 @@ pub(crate) fn create_job_for_task_inner<'a>(
         }
 
         tx.commit().await.context("Failed to commit job creation")?;
+
+        // Task step retry spec § 4.2: the parent job `pending` → `running`
+        // (with its start) AFTER the commit — an `UPDATE` of the job row
+        // after the claim's `FOR SHARE` in one transaction could deadlock two
+        // dispatchers of one parent — and BEFORE the child's initialisation,
+        // so a child that finishes during it settles a `running` parent, not
+        // a `pending` one without `started_at`. A lost claim returned above:
+        // it never starts the parent. An error here is logged, not returned:
+        // the child is committed and must still be initialised.
+        if let CreationMode::TaskChild { claim } = &mode {
+            if let Err(e) = JobRepo::mark_running_if_pending_server(pool, claim.job_id).await {
+                tracing::warn!(
+                    parent_job_id = %claim.job_id,
+                    child_job_id = %job_id,
+                    "failed to mark the parent job running: {:#}",
+                    e
+                );
+            }
+        }
 
         metrics::counter!(
             crate::metrics::STROEM_JOBS_CREATED_TOTAL,
@@ -830,30 +930,42 @@ pub(crate) fn create_job_for_task_inner<'a>(
             Err(e) => {
                 let msg = format!("[creation] initialisation failed: {:#}", e);
                 tracing::error!(job_id = %job_id, "{}", msg);
-                // One transaction: a half-applied compensation would leave
-                // failed steps under a non-terminal job with no live step to
-                // trigger another sweep.
-                let mut tx = pool
-                    .begin()
+                compensate_failed_init(pool, job_id, &msg)
                     .await
-                    .context("begin compensation transaction after initialisation error")?;
-                // Job row before steps: the lock order of `release_claim`
-                // (job → step), so the two never deadlock (40P01).
-                JobRepo::mark_failed_tx(&mut *tx, job_id)
-                    .await
-                    .context("mark job failed after initialisation error")?;
-                JobStepRepo::fail_non_terminal_steps_tx(&mut *tx, job_id, &msg)
-                    .await
-                    .context("fail steps after initialisation error")?;
-                tx.commit()
-                    .await
-                    .context("commit compensation after initialisation error")?;
+                    .context(ChildCommitted)?;
                 return Ok(CreatedJob::new(job_id, true));
             }
         };
 
         Ok(CreatedJob::new(job_id, settled.is_some()))
     })
+}
+
+/// Fail a committed job whose initialisation errored (spec §6.2 / P8). One
+/// transaction: a half-applied compensation would leave failed steps under a
+/// non-terminal job with no live step to trigger another sweep. The steps
+/// are failed only if the job was still live: a job that a user cancelled
+/// during its initialisation stays `cancelled` (task step retry spec § 4.2,
+/// D1: its step is not retried).
+async fn compensate_failed_init(pool: &PgPool, job_id: Uuid, msg: &str) -> Result<()> {
+    let mut tx = pool
+        .begin()
+        .await
+        .context("begin compensation transaction after initialisation error")?;
+    // Job row before steps: the lock order of `release_claim` (job → step), so
+    // the two never deadlock (40P01).
+    let applied = JobRepo::mark_failed_tx(&mut *tx, job_id)
+        .await
+        .context("mark job failed after initialisation error")?;
+    if applied {
+        JobStepRepo::fail_non_terminal_steps_tx(&mut *tx, job_id, msg)
+            .await
+            .context("fail steps after initialisation error")?;
+    }
+    tx.commit()
+        .await
+        .context("commit compensation after initialisation error")?;
+    Ok(())
 }
 
 /// The task pin a `type: task` step carries (spec § 6 `task_*` columns): the
@@ -887,12 +999,22 @@ pub(crate) fn build_step(
     let required_ability = compute_required_ability(action);
     let required_tags = compute_required_tags(action);
     let runner = derive_runner(action);
-    // `retry:` has no effect on a `type: task` step: its row carries no budget
-    // (`JobStepRepo::fail_or_retry` also refuses rows written before this).
-    let retry = if action.action_type == "task" {
-        retry_cols(None)
+    // A `type: task` row keeps its input template, which makes it eligible
+    // for retry (task step retry spec § 4.3, § 4.10), and a budget clamped to
+    // the validated range (D9). A row an older release created has no
+    // template and never retries.
+    let (retry, input_template) = if action.action_type == "task" {
+        (
+            clamp_task_retry(retry_cols(
+                resolve_step_retry_config(flow_step, action).as_ref(),
+            )),
+            Some(input.clone().unwrap_or_else(|| serde_json::json!({}))),
+        )
     } else {
-        retry_cols(resolve_step_retry_config(flow_step, action).as_ref())
+        (
+            retry_cols(resolve_step_retry_config(flow_step, action).as_ref()),
+            None,
+        )
     };
 
     NewJobStep {
@@ -925,6 +1047,7 @@ pub(crate) fn build_step(
         task_ref: task_pin.as_ref().map(|p| p.git_ref.clone()),
         task_revision: task_pin.map(|p| p.commit),
         ref_template: None,
+        input_template,
     }
 }
 
@@ -954,6 +1077,21 @@ struct RetryCols {
     strategy: Option<String>,
     jitter: bool,
 }
+
+/// Task step retry spec D9: a `type: task` row's budget stays in the range
+/// validation enforces on a step's `retry:` (at most 10 executions, `delay`
+/// at most 1 h), because an action-level `retry:` is never range-checked.
+fn clamp_task_retry(cols: RetryCols) -> RetryCols {
+    RetryCols {
+        max_retries: cols.max_retries.map(|m| m.min(TASK_RETRY_MAX_RETRIES)),
+        backoff_secs: cols.backoff_secs.map(|d| d.min(TASK_RETRY_MAX_DELAY_SECS)),
+        ..cols
+    }
+}
+
+/// D9 limits: `max_retries` = `max_attempts - 1`, so 9 is 10 executions.
+const TASK_RETRY_MAX_RETRIES: i32 = 9;
+const TASK_RETRY_MAX_DELAY_SECS: i32 = 3600;
 
 fn retry_cols(retry: Option<&RetryConfig>) -> RetryCols {
     RetryCols {
@@ -1205,6 +1343,10 @@ fn deferred_row(
         task_ref: None,
         task_revision: None,
         ref_template: Some(template.to_string()),
+        // Every deferred row keeps its template: its action type is known
+        // only at the resolve, which never writes this column (task step
+        // retry spec § 4.3).
+        input_template: Some(serde_json::to_value(&flow_step.input).unwrap_or_default()),
     })
 }
 
@@ -1213,6 +1355,7 @@ pub(crate) async fn compute_depth(pool: &PgPool, job: &JobRow) -> Result<u32> {
     let mut depth = 0u32;
     let mut current_parent = job.parent_job_id;
     while let Some(parent_id) = current_parent {
+        crate::retry_wake::beat(); // one job read per level (spec 2026-12-09 § 4.6)
         depth += 1;
         if depth >= MAX_TASK_DEPTH {
             break;
@@ -1822,7 +1965,7 @@ mod tests {
             "a".to_string(),
             &flow_step,
             &action,
-            None,
+            Some(serde_json::to_value(&flow_step.input).unwrap()),
             StepStatus::Ready,
             JobDefaults::default(),
             None,
@@ -1832,25 +1975,44 @@ mod tests {
         )
     }
 
-    /// `retry:` has no effect on a `type: task` step, so its row carries no
-    /// retry budget, from the step or from the action.
+    /// Task step retry spec § 4.3, § 4.10, D9 (T32): a `type: task` row gets
+    /// its input template and a budget clamped to the validated range (at
+    /// most 10 executions, `delay` at most 1 h); a worker row is unchanged and
+    /// gets no template.
     #[test]
-    fn build_step_writes_no_retry_budget_for_a_task_action() {
+    fn build_step_writes_template_and_clamped_budget_for_a_task_action() {
         let row = step_row(
-            "{ type: task, task: child, retry: { max_attempts: 3 } }",
-            "{ action: a, retry: { max_attempts: 2, delay: 5s, backoff: exponential, jitter: true } }",
+            "{ type: task, task: child }",
+            "{ action: a, input: { x: '{{ input.y }}' }, \
+               retry: { max_attempts: 2, delay: 5s, backoff: exponential, jitter: true } }",
         );
-        assert_eq!(row.max_retries, None);
-        assert_eq!(row.retry_backoff_secs, None);
-        assert_eq!(row.retry_strategy, None);
-        assert!(!row.retry_jitter);
-
-        let row = step_row(
-            "{ type: script, script: 'true' }",
-            "{ action: a, retry: { max_attempts: 2, delay: 5s } }",
-        );
-        assert_eq!(row.max_retries, Some(1), "other types keep it");
+        assert_eq!(row.input_template, Some(json!({"x": "{{ input.y }}"})));
+        assert_eq!(row.max_retries, Some(1));
         assert_eq!(row.retry_backoff_secs, Some(5));
+        assert_eq!(row.retry_strategy.as_deref(), Some("exponential"));
+        assert!(row.retry_jitter);
+
+        // Action-level `retry:` is not range-checked: clamp it (D9).
+        let row = step_row(
+            "{ type: task, task: child, retry: { max_attempts: 50, delay: 2h } }",
+            "{ action: a }",
+        );
+        assert_eq!(row.max_retries, Some(9), "at most 10 executions");
+        assert_eq!(row.retry_backoff_secs, Some(3600), "delay at most 1 h");
+        assert!(row.input_template.is_some(), "eligible without input too");
+
+        // No `retry:` → eligible, but no budget.
+        let row = step_row("{ type: task, task: child }", "{ action: a }");
+        assert!(row.input_template.is_some());
+        assert_eq!(row.max_retries, None);
+
+        // A worker row: no template, budget unclamped as today.
+        let row = step_row(
+            "{ type: script, script: 'true', retry: { max_attempts: 50 } }",
+            "{ action: a }",
+        );
+        assert_eq!(row.input_template, None);
+        assert_eq!(row.max_retries, Some(49));
     }
 
     /// An action-level `retry:` is not range-checked by validation, so
@@ -2773,6 +2935,24 @@ mod tests {
         assert_eq!(row.timeout_secs, Some(600));
         assert!(row.max_retries.is_none() && row.retry_strategy.is_none());
         assert!(!row.retry_jitter);
+
+        assert_eq!(
+            row.input_template,
+            Some(json!({})),
+            "no input: an empty template"
+        );
+
+        // Task step retry spec § 4.3: every deferred row keeps its input
+        // template (its action type is known only at the resolve, and only
+        // task dispatch reads the column).
+        let row = deferred_row(
+            &ctx,
+            "s",
+            &step("action: B.deploy\nref: \"{{ input.b }}\"\ninput: { x: '{{ input.c }}' }"),
+            StepStatus::Ready,
+        )
+        .unwrap();
+        assert_eq!(row.input_template, Some(json!({"x": "{{ input.c }}"})));
 
         // § 4.2 rule 4: a library item or an unknown workspace is refused now.
         for (action, want) in [

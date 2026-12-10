@@ -2,7 +2,7 @@ import { describe, it, expect } from "vitest";
 import { render, screen } from "@testing-library/react";
 import { MemoryRouter } from "react-router";
 import { StepTimeline } from "../step-timeline";
-import type { JobStep, SkipReason, StepDurationStats } from "@/lib/types";
+import type { ChildJobRef, JobStep, SkipReason, StepDurationStats } from "@/lib/types";
 
 // ---------------------------------------------------------------------------
 // Factories
@@ -450,5 +450,58 @@ describe("StepTimeline", () => {
     ]);
     expect(screen.queryByTestId("step-deferred-ref-publish")).toBeNull();
     expect(screen.getByTestId("step-pin-publish").textContent).toBe("@ release/2.3 · 3f2a9c0");
+  });
+
+  // -------------------------------------------------------------------------
+  // Child job links of a type: task step — "attempt N" (task step retry, D7)
+  // -------------------------------------------------------------------------
+
+  function makeChild(id: string, attempt: number | null): ChildJobRef {
+    return {
+      id,
+      workspace: "default",
+      task_name: "deploy",
+      status: "failed",
+      created_at: "2024-06-15T10:00:00Z",
+      ref: null,
+      revision: null,
+      attempt,
+    };
+  }
+
+  it("shows 'attempt N' (executions, from 1) on each child link when a step has more than one child", () => {
+    renderTimeline([
+      makeStep({
+        step_name: "run",
+        action_type: "task",
+        // Newest first, as the API lists them.
+        child_jobs: [makeChild("c2", 1), makeChild("c1", 0)],
+      }),
+    ]);
+    expect(screen.getByTestId("child-job-attempt-c1").textContent).toBe("attempt 1");
+    expect(screen.getByTestId("child-job-attempt-c2").textContent).toBe("attempt 2");
+    // The label is part of the link to the child job.
+    expect(screen.getByTestId("child-job-attempt-c2").closest("a")?.getAttribute("href")).toBe(
+      "/jobs/c2",
+    );
+  });
+
+  it("shows no attempt label when a step has one child", () => {
+    renderTimeline([
+      makeStep({ step_name: "run", action_type: "task", child_jobs: [makeChild("c1", 0)] }),
+    ]);
+    expect(screen.queryByTestId("child-job-attempt-c1")).toBeNull();
+  });
+
+  it("labels only stamped children: an unstamped child (attempt null) has no label", () => {
+    renderTimeline([
+      makeStep({
+        step_name: "run",
+        action_type: "task",
+        child_jobs: [makeChild("c2", 1), makeChild("c1", null)],
+      }),
+    ]);
+    expect(screen.getByTestId("child-job-attempt-c2").textContent).toBe("attempt 2");
+    expect(screen.queryByTestId("child-job-attempt-c1")).toBeNull();
   });
 });

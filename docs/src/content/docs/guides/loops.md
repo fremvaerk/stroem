@@ -172,6 +172,8 @@ tasks:
 
 Each instance creates a full child job with its own steps, logs, and lifecycle. The called task can itself use `for_each` — enabling nested iteration through separate job scopes.
 
+With `retry:` on the step (or on the `type: task` action), each instance retries on its own, with a new child job per attempt; the other instances and the loop's placeholder are not retried. A loop over N items with `max_attempts: M` can create up to N × M child jobs. See [Retry + task actions](/guides/retry/#retry--task-actions).
+
 ## Error Handling
 
 | Scenario | Behavior |

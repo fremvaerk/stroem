@@ -576,6 +576,12 @@ async fn background_task_alive_reflects_atomic_flag() -> Result<()> {
             && l.ends_with("} 0")
     });
     assert!(has_scheduler_zero, "expected scheduler=0 in:\n{body}");
+    let has_retry_wake_zero = body.lines().any(|l| {
+        l.starts_with(stroem_server::metrics::STROEM_BACKGROUND_TASK_ALIVE)
+            && l.contains(r#"task="retry_wake""#)
+            && l.ends_with("} 0")
+    });
+    assert!(has_retry_wake_zero, "expected retry_wake=0 in:\n{body}");
     Ok(())
 }
 

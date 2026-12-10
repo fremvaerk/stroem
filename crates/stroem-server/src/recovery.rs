@@ -3,7 +3,9 @@ use crate::state::{AliveGuard, AppState};
 use anyhow::Result;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use stroem_db::{InputFileRepo, JobRepo, JobStepRepo, RetentionJobInfo, WorkerRepo};
+use stroem_db::{
+    InputFileRepo, JobRepo, JobStepRepo, RetentionJobInfo, TaskFailCause, TaskFailure, WorkerRepo,
+};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -140,10 +142,9 @@ async fn sweep(state: &AppState) -> Result<()> {
         state
             .append_server_log(
                 step_info.job_id,
-                &format!(
-                    "[recovery] Step '{}' timed out, marking as failed",
-                    step_info.step_name
-                ),
+                // Neutral: the failure below may still be retried (a
+                // `[retry]` line follows then).
+                &format!("[recovery] Step '{}' timed out", step_info.step_name),
             )
             .await;
 
@@ -154,17 +155,35 @@ async fn sweep(state: &AppState) -> Result<()> {
         );
 
         // Same claim guard as phase 1: the timeout belongs to the running
-        // claim selected above, not to a later attempt or a finished one.
-        if let Err(e) = state
-            .settlement()
-            .claimed_step_failed(
-                step_info.job_id,
-                &step_info.step_name,
-                &error_msg,
-                step_info.claim(),
-            )
-            .await
-        {
+        // claim selected above, not to a later attempt or a finished one. A
+        // `type: task` row has no claim: its guard is the attempt selected
+        // above, and it retries only while its current child is live (task
+        // step retry spec 2026-12-09 § 4.4).
+        let result = if step_info.action_type == "task" {
+            state
+                .settlement()
+                .task_step_failed(
+                    step_info.job_id,
+                    &step_info.step_name,
+                    &error_msg,
+                    TaskFailure {
+                        attempt: step_info.retry_attempt,
+                        cause: TaskFailCause::Timeout,
+                    },
+                )
+                .await
+        } else {
+            state
+                .settlement()
+                .claimed_step_failed(
+                    step_info.job_id,
+                    &step_info.step_name,
+                    &error_msg,
+                    step_info.claim(),
+                )
+                .await
+        };
+        if let Err(e) = result {
             tracing::error!(
                 "Failed to orchestrate after step timeout '{}/{}': {:#}",
                 step_info.job_id,
@@ -183,9 +202,9 @@ async fn sweep(state: &AppState) -> Result<()> {
         }
     }
 
-    // Phase 2.1: cancel the live child job of every `type: task` step that is
-    // no longer `running` (a timeout above, or an earlier one whose cleanup
-    // was lost).
+    // Phase 2.1: cancel every live stale `type: task` child — its step is no
+    // longer `running`, or it belongs to an earlier attempt (a timeout above
+    // failed or retried the step, or an earlier cleanup was lost).
     cancel_orphaned_task_children(state, StalledSweepBounds::default()).await;
 
     // Phase 2.5: Fail suspended approval steps that exceeded their timeout

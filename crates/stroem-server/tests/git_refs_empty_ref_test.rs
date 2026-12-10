@@ -522,13 +522,23 @@ async fn a_dispatcher_without_a_pin_loses_to_a_stamp() -> Result<()> {
             "etl",
             "release/2.3",
             &fx.commits.etl_release,
+            0,
         )
         .await?
     );
-    assert!(
-        !stroem_db::JobStepRepo::claim_task_dispatch(&fx.pool, job_id, "call", None).await?,
-        "the empty-ref dispatcher's claim"
-    );
+    // Its claim, in the child's creation transaction as dispatch runs it.
+    let mut tx = fx.pool.begin().await?;
+    let won = stroem_db::JobStepRepo::claim_task_dispatch_tx(
+        &mut tx,
+        job_id,
+        "call",
+        None,
+        0,
+        &json!({}),
+    )
+    .await?;
+    tx.commit().await?;
+    assert!(!won, "the empty-ref dispatcher's claim");
     assert!(
         !stroem_db::JobStepRepo::fail_task_dispatch(
             &fx.pool,
@@ -537,6 +547,7 @@ async fn a_dispatcher_without_a_pin_loses_to_a_stamp() -> Result<()> {
             "a stale failure",
             stroem_common::models::job::StepStatus::Ready,
             None,
+            0,
         )
         .await?,
         "the empty-ref dispatcher's failure"

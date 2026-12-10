@@ -130,6 +130,8 @@ pub async fn gather_gauges(state: &AppState) {
         .set(f64::from(bg.recovery_alive.load(Ordering::Relaxed)));
     gauge!(STROEM_BACKGROUND_TASK_ALIVE, "task" => "event_source")
         .set(f64::from(bg.event_source_alive.load(Ordering::Relaxed)));
+    gauge!(STROEM_BACKGROUND_TASK_ALIVE, "task" => "retry_wake")
+        .set(f64::from(bg.retry_wake_alive.load(Ordering::Relaxed)));
 
     // Absent until the loop's first iteration (absence = stale, like the
     // DB-backed gauges below) — never a fake 0.
@@ -137,6 +139,7 @@ pub async fn gather_gauges(state: &AppState) {
         ("scheduler", &bg.scheduler_beat),
         ("recovery", &bg.recovery_beat),
         ("event_source", &bg.event_source_beat),
+        ("retry_wake", &bg.retry_wake_beat),
     ] {
         if let Some(age) = beat.age() {
             gauge!(STROEM_BACKGROUND_TASK_LAST_TICK_AGE_SECONDS, "task" => task)

@@ -1004,10 +1004,16 @@ fn mark_all_tasks_alive(state: &stroem_server::state::AppState) {
         &bg.scheduler_alive,
         &bg.recovery_alive,
         &bg.event_source_alive,
+        &bg.retry_wake_alive,
     ] {
         flag.store(true, Ordering::Relaxed);
     }
-    for beat in [&bg.scheduler_beat, &bg.recovery_beat, &bg.event_source_beat] {
+    for beat in [
+        &bg.scheduler_beat,
+        &bg.recovery_beat,
+        &bg.event_source_beat,
+        &bg.retry_wake_beat,
+    ] {
         beat.beat();
     }
 }
@@ -1058,6 +1064,7 @@ async fn livez_fails_when_scheduler_stalled_but_readiness_holds() -> Result<()> 
     assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(json["checks"]["scheduler"], "stalled");
     assert_eq!(json["checks"]["recovery"], "ok");
+    assert_eq!(json["checks"]["retry_wake"], "ok");
     Ok(())
 }
 

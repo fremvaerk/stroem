@@ -4,7 +4,7 @@
 use super::{CreatedJob, Settlement};
 use anyhow::{Context, Result};
 use stroem_common::models::workflow::{TaskDef, WorkspaceConfig};
-use stroem_db::{JobRow, JobStepRow};
+use stroem_db::{JobRow, JobStepRepo, JobStepRow};
 use uuid::Uuid;
 
 /// The server-log line for a `fail_or_retry` outcome, or `None` when there is
@@ -204,13 +204,7 @@ pub(super) async fn create_retry_job(
     let retry_job_id = created.job_id;
 
     if delay_secs > 0 {
-        let retry_at = chrono::Utc::now() + chrono::Duration::seconds(delay_secs as i64);
-        sqlx::query("UPDATE job_step SET retry_at = $1 WHERE job_id = $2 AND status = 'ready'")
-            .bind(retry_at)
-            .bind(retry_job_id)
-            .execute(&s.pool)
-            .await
-            .context("Failed to set retry_at on retry job steps")?;
+        JobStepRepo::delay_ready_steps(&s.pool, retry_job_id, delay_secs).await?;
     }
 
     s.server_log(

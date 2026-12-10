@@ -145,6 +145,7 @@ async fn hook_chain_depth(pool: &PgPool, job: &stroem_db::JobRow) -> usize {
     let mut parent_job_id = job.parent_job_id;
 
     for _ in 0..MAX_HOPS {
+        crate::retry_wake::beat(); // one job read per hop (spec 2026-12-09 § 4.6)
         let next = if source_type == SourceType::Hook.as_ref() {
             depth += 1;
             source_job_id.or_else(|| {
@@ -304,6 +305,9 @@ pub async fn fire_hooks_of_kind(
 
     let defaults = s.defaults;
     for (i, hook) in hooks.iter().enumerate() {
+        // One unit of progress of the retry loop (spec 2026-12-09 § 4.6):
+        // each hook creates a job.
+        crate::retry_wake::beat();
         if let Err(e) = fire_single_hook(
             s,
             workspace_config,
@@ -421,6 +425,9 @@ pub async fn fire_suspended_hooks(
 
     let defaults = s.defaults;
     for (i, hook) in hooks.iter().enumerate() {
+        // One unit of progress of the retry loop (spec 2026-12-09 § 4.6):
+        // each hook creates a job.
+        crate::retry_wake::beat();
         if let Err(e) = fire_single_hook(
             s,
             workspace_config,
@@ -798,6 +805,10 @@ async fn fire_single_hook(
         action,
         Some(rendered_input),
         StepStatus::Ready,
+        // A hook's input is already rendered, and it is never a retry
+        // template (task step retry spec § 2, non-goals): a `type: task` hook
+        // action returned above, so this row is not a task row and
+        // `build_step` writes no template.
         defaults,
         None,
         None,
@@ -805,7 +816,7 @@ async fn fire_single_hook(
         None,
     );
 
-    JobStepRepo::create_steps_tx(&mut *tx, &[step])
+    JobStepRepo::create_steps_tx(&mut tx, &[step])
         .await
         .context("Failed to create hook job step")?;
 

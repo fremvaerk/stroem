@@ -5437,6 +5437,7 @@ async fn test_worker_register_and_claim() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -5522,6 +5523,7 @@ async fn test_claim_renders_job_revision_in_action_spec_and_image() -> Result<()
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -6185,6 +6187,7 @@ async fn test_orchestrator_with_failure_db() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -6322,6 +6325,7 @@ async fn test_orchestrator_linear_flow_db() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -6353,6 +6357,7 @@ async fn test_orchestrator_linear_flow_db() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -6384,6 +6389,7 @@ async fn test_orchestrator_linear_flow_db() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -8059,6 +8065,7 @@ async fn test_script_rendering_failure_fails_step_inline() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -8165,6 +8172,7 @@ async fn test_env_rendering_failure_fails_step() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -8262,6 +8270,7 @@ async fn test_script_rendering_failure_fails_step() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -8366,6 +8375,7 @@ async fn test_manifest_rendering_failure_fails_step() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -8464,6 +8474,7 @@ async fn test_image_rendering_failure_fails_step() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -9975,6 +9986,7 @@ async fn test_job_output_from_terminal_step() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -10006,6 +10018,7 @@ async fn test_job_output_from_terminal_step() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -10133,6 +10146,7 @@ async fn test_job_output_null_when_terminal_has_no_output() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -10164,6 +10178,7 @@ async fn test_job_output_null_when_terminal_has_no_output() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -10311,6 +10326,7 @@ async fn test_job_output_multiple_terminal_steps() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -10342,6 +10358,7 @@ async fn test_job_output_multiple_terminal_steps() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -10373,6 +10390,7 @@ async fn test_job_output_multiple_terminal_steps() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -10525,6 +10543,7 @@ async fn test_failing_job_status_with_jsonl_logs() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -10691,6 +10710,7 @@ async fn test_fail_in_chain_stops_job() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -10722,6 +10742,7 @@ async fn test_fail_in_chain_stops_job() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -10872,6 +10893,7 @@ async fn test_step_failure_skips_dependents() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -10903,6 +10925,7 @@ async fn test_step_failure_skips_dependents() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -11032,6 +11055,7 @@ async fn test_continue_on_failure_promotes_after_fail() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -11063,6 +11087,7 @@ async fn test_continue_on_failure_promotes_after_fail() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -11201,6 +11226,7 @@ async fn test_continue_on_failure_step_fails_job_succeeds() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -11232,6 +11258,7 @@ async fn test_continue_on_failure_step_fails_job_succeeds() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -11367,6 +11394,7 @@ async fn test_mixed_tolerable_and_intolerable_failures() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -11398,6 +11426,7 @@ async fn test_mixed_tolerable_and_intolerable_failures() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -11546,6 +11575,7 @@ async fn test_cascading_skip() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -11577,6 +11607,7 @@ async fn test_cascading_skip() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -11608,6 +11639,7 @@ async fn test_cascading_skip() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -12625,6 +12657,7 @@ async fn test_worker_claim_has_workspace_field() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -13562,6 +13595,7 @@ async fn test_worker_claim_across_workspaces() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -13612,6 +13646,7 @@ async fn test_worker_claim_across_workspaces() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -16321,6 +16356,7 @@ async fn test_task_action_not_claimed_by_worker() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     };
     JobStepRepo::create_steps(&pool, &[step]).await?;
 
@@ -17835,6 +17871,7 @@ async fn test_get_worker_with_steps() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
     JobStepRepo::mark_running(&pool, job_id, "say-hello", worker_id).await?;
@@ -20102,7 +20139,7 @@ async fn test_scheduler_fires_cron_trigger() -> Result<()> {
     let jobs = sqlx::query_as::<_, stroem_db::JobRow>(
         "SELECT job_id, workspace, task_name, mode, input, output, status, source_type, \
          source_id, worker_id, revision, created_at, started_at, completed_at, log_path, \
-         parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder FROM job WHERE source_type = $1",
+         parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder, parent_step_attempt FROM job WHERE source_type = $1",
     )
     .bind("trigger")
     .fetch_all(&pool)
@@ -20270,7 +20307,7 @@ async fn test_scheduler_passes_trigger_input_to_job() -> Result<()> {
     let jobs = sqlx::query_as::<_, stroem_db::JobRow>(
         "SELECT job_id, workspace, task_name, mode, input, output, status, source_type, \
          source_id, worker_id, revision, created_at, started_at, completed_at, log_path, \
-         parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder FROM job WHERE source_type = $1 LIMIT 1",
+         parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder, parent_step_attempt FROM job WHERE source_type = $1 LIMIT 1",
     )
     .bind("trigger")
     .fetch_all(&pool)
@@ -20475,6 +20512,7 @@ async fn test_multi_workspace_worker_claims_from_correct_workspace() -> Result<(
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -20524,6 +20562,7 @@ async fn test_multi_workspace_worker_claims_from_correct_workspace() -> Result<(
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         }],
     )
     .await?;
@@ -22406,7 +22445,7 @@ async fn test_scheduler_triggered_job_stores_revision() -> Result<()> {
     let jobs = sqlx::query_as::<_, stroem_db::JobRow>(
         "SELECT job_id, workspace, task_name, mode, input, output, status, source_type, \
          source_id, worker_id, revision, created_at, started_at, completed_at, log_path, \
-         parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder FROM job WHERE source_type = $1",
+         parent_job_id, parent_step_name, timeout_secs, retry_of_job_id, retry_job_id, retry_attempt, max_retries, raw_input, source_job_id, restart_from_step, restart_from_steps, git_ref, task_folder, parent_step_attempt FROM job WHERE source_type = $1",
     )
     .bind("trigger")
     .fetch_all(&pool)
@@ -25562,6 +25601,7 @@ fn make_loop_step(
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }
 }
 
@@ -30498,6 +30538,7 @@ async fn test_claim_fails_agent_step_with_real_prompt_render_error() -> Result<(
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         // A step named like a framework key (`secret`) already completed in
         // the same job: the collision must be flushed to the job log even
@@ -30532,6 +30573,7 @@ async fn test_claim_fails_agent_step_with_real_prompt_render_error() -> Result<(
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -30683,6 +30725,7 @@ async fn test_claim_renders_each_item_in_agent_prompt_for_loop_instance() -> Res
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -30794,6 +30837,7 @@ async fn test_claim_render_error_does_not_leak_secret_values() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -31527,6 +31571,7 @@ async fn test_claim_renders_state_in_image_and_agent_prompt() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
         NewJobStep {
             action_ref: None,
@@ -31562,6 +31607,7 @@ async fn test_claim_renders_state_in_image_and_agent_prompt() -> Result<()> {
             retry_jitter: false,
             action_workspace: None,
             action_revision: None,
+            input_template: None,
         },
     ];
     JobStepRepo::create_steps(&pool, &steps).await?;
@@ -31674,6 +31720,7 @@ async fn test_claim_omits_state_keys_when_state_storage_unconfigured() -> Result
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -31812,6 +31859,7 @@ async fn test_claim_renders_state_from_archive_for_pre_047_row() -> Result<()> {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }];
     JobStepRepo::create_steps(&pool, &steps).await?;
 
@@ -31956,6 +32004,7 @@ fn pending_step(
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }
 }
 

@@ -387,16 +387,16 @@ When the `deploy` task's `cleanup` step becomes ready, the server creates a chil
 - Self-referencing tasks are rejected at validation time (with `ref`, the same task at another commit is allowed)
 - Maximum nesting depth of 10 levels prevents infinite recursion
 - Input templates are rendered server-side before creating the child job
-- `retry` has no effect, on the action or on a step that uses it (validation warns, based on the local action definition). See [Retry + task actions](/guides/retry/#retry--task-actions)
+- `retry`, on the action or on a step that uses it, re-runs the step with a new child job when the child job fails or the step `timeout` expires. See [Retry + task actions](/guides/retry/#retry--task-actions)
 
 ### Parent-child relationship
 
 - Child jobs track their parent via `parent_job_id` and `parent_step_name`
 - When a child completes, the parent step is marked completed with the child's output
-- When a child fails, the parent step is marked as failed
-- When the parent step's `timeout` expires, the step fails and the server cancels the child job; a child result that arrives after the step failed or was cancelled does not change the step
+- When a child fails, the parent step is marked as failed, or it retries with a new child job (`retry:`)
+- When the parent step's `timeout` expires, the step fails (or retries) and the server cancels the child job; a child result that arrives after the step failed, was cancelled or moved on to a later attempt does not change the step
 - The parent's orchestrator runs after child completion, promoting downstream steps
-- The job detail's step view lists every child job created for the step (`child_jobs`), newest first
+- The job detail's step view lists every child job created for the step (`child_jobs`), newest first. Each entry has `attempt`, the step attempt that created it (from 0; `null` for a child created by an older release), and the UI labels the links "attempt N" when a step has more than one child
 - A child job's detail page links back under its title — **child of `<parent>` at step `<step>`** — and `GET /api/jobs/{id}` returns both `parent_job_id` and `parent_step_name`
 
 ### Behaviour changes in 0.16.5

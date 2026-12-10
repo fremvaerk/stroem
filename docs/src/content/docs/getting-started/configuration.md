@@ -225,7 +225,7 @@ leader:
 | Field | Default | Meaning |
 |---|---|---|
 | `lease_secs` | `30` | How long the leader's database session may stay silent before PostgreSQL ends it and frees the leader lock (`idle_session_timeout`). A frozen leader is replaced about one lease later. The ping interval, the ping and acquire timeouts and the leader validity are derived from it (see [Leader settings](/operations/high-availability/#leader-settings)). Between `10` and `3600`. |
-| `self_release_after_secs` | `30` | How long the scheduler, recovery or event-source loop on the leader must stay stalled, or stay exited, before the leader releases the lock to another replica. `0` turns self-release off. At most `3600`. |
+| `self_release_after_secs` | `30` | How long the scheduler, recovery, event-source or task step retry loop on the leader must stay stalled, or stay exited, before the leader releases the lock to another replica. `0` turns self-release off. At most `3600`. |
 
 Environment overrides use the usual form, e.g. `STROEM__LEADER__LEASE_SECS=60`.
 

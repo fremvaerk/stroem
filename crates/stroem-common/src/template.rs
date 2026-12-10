@@ -10,6 +10,25 @@ use crate::template_error::{TemplateError, ValsFailure, ValsFailureKind};
 /// Name the `vals` filter is registered under.
 pub(crate) const VALS_FILTER: &str = "vals";
 
+/// The render progress hook ([`set_render_progress_hook`]); unset = no-op.
+static RENDER_PROGRESS: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Install `hook`, called once after each render (`render_template_with`,
+/// `render_ref_template`) and once after each `vals` process call inside a
+/// render, success or failure: a render with one `vals` call reports 2. The
+/// server's retry loop counts each call as progress (task step retry spec
+/// § 4.6).
+/// The first call wins; returns whether this call installed the hook.
+pub fn set_render_progress_hook(hook: fn()) -> bool {
+    RENDER_PROGRESS.set(hook).is_ok()
+}
+
+fn render_progress() {
+    if let Some(hook) = RENDER_PROGRESS.get() {
+        hook();
+    }
+}
+
 /// Tera filter that resolves `ref+` secret references via the vals CLI.
 ///
 /// Usage in templates: `{{ secret.KEY | vals }}`
@@ -22,6 +41,21 @@ pub(crate) fn vals_filter_with(
     value: &tera::Value,
     budget: LoadBudget,
     slot: &Mutex<Option<ValsFailure>>,
+) -> tera::TeraResult<tera::Value> {
+    vals_filter_cmd(value, budget, slot, || {
+        let mut cmd = std::process::Command::new("vals");
+        cmd.args(["eval", "-f", "-", "-o", "json"]);
+        cmd
+    })
+}
+
+/// [`vals_filter_with`] with the `vals eval` command built by `command`
+/// (tests pass a stub that prints a resolved value).
+fn vals_filter_cmd(
+    value: &tera::Value,
+    budget: LoadBudget,
+    slot: &Mutex<Option<ValsFailure>>,
+    command: impl FnOnce() -> std::process::Command,
 ) -> tera::TeraResult<tera::Value> {
     let fail = |kind: ValsFailureKind, stderr: String| {
         *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(ValsFailure { kind, stderr });
@@ -37,9 +71,9 @@ pub(crate) fn vals_filter_with(
 
     let input_str = serde_json::to_string(&serde_json::json!({ "_v": s }))
         .map_err(|_| fail(ValsFailureKind::BadOutput, String::new()))?;
-    let mut cmd = std::process::Command::new("vals");
-    cmd.args(["eval", "-f", "-", "-o", "json"]);
-    let output = run_with_deadline(cmd, Some(input_str.as_bytes()), &budget).map_err(|e| {
+    let output = run_with_deadline(command(), Some(input_str.as_bytes()), &budget);
+    render_progress();
+    let output = output.map_err(|e| {
         if is_deadline_exceeded(&e) {
             fail(ValsFailureKind::TimedOut, String::new())
         } else {
@@ -86,7 +120,11 @@ pub fn render_template_with(
     let ctx = tera::Context::from_serialize(context)
         .map_err(|e| anyhow::Error::new(TemplateError::context_conversion(&e)))
         .context("Failed to convert JSON to Tera context")?;
-    tera.render_str(template, &ctx, false).map_err(|e| {
+    let rendered = tera.render_str(template, &ctx, false);
+    // One unit of progress per render, success or failure (a render on a
+    // large context can take long without any `vals` call).
+    render_progress();
+    rendered.map_err(|e| {
         let vals = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
         let outer = if matches!(e.kind(), tera::ErrorKind::SyntaxError(_)) {
             "Failed to parse template"
@@ -129,7 +167,9 @@ pub fn render_ref_template(template: &str, context: &serde_json::Value) -> Resul
     let ctx = tera::Context::from_serialize(context)
         .map_err(|e| anyhow::Error::new(TemplateError::context_conversion(&e)))
         .context("Failed to convert JSON to Tera context")?;
-    tera.render_str(template, &ctx, false).map_err(|e| {
+    let rendered = tera.render_str(template, &ctx, false);
+    render_progress();
+    rendered.map_err(|e| {
         let outer = if matches!(e.kind(), tera::ErrorKind::SyntaxError(_)) {
             "Failed to parse template"
         } else {
@@ -2010,6 +2050,78 @@ mod tests {
             ),
             "{kind:?}"
         );
+    }
+
+    thread_local! {
+        static PROGRESS_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    }
+
+    fn count_progress() {
+        PROGRESS_CALLS.with(|c| c.set(c.get() + 1));
+    }
+
+    /// Task step retry spec § 4.6: each `vals` process call reports one
+    /// unit of render progress, success or failure; a value that starts no
+    /// process reports none. Counted per thread: other tests call `vals` too.
+    #[test]
+    fn each_vals_process_call_reports_render_progress() {
+        set_render_progress_hook(count_progress);
+        let before = PROGRESS_CALLS.with(std::cell::Cell::get);
+        for _ in 0..3 {
+            // A missing local file: the process runs (or cannot start), and fails.
+            let r = vals_direct(tera::Value::from(
+                "ref+file:///nonexistent-stroem-test/x.txt",
+            ));
+            assert!(r.is_err());
+        }
+        assert!(vals_direct(tera::Value::from("plain")).is_ok());
+        assert!(vals_direct(tera::Value::from(42)).is_ok());
+        assert_eq!(PROGRESS_CALLS.with(std::cell::Cell::get) - before, 3);
+    }
+
+    /// Task step retry spec § 4.6: a SUCCESSFUL `vals` lookup reports one
+    /// unit of progress too (a stub `vals eval` that prints a resolved
+    /// value; no `vals` binary is needed). The stub is `/bin/sh`: unix only,
+    /// like the subprocess tests in `budget.rs`.
+    #[cfg(unix)]
+    #[test]
+    fn a_successful_vals_lookup_reports_render_progress() {
+        set_render_progress_hook(count_progress);
+        let before = PROGRESS_CALLS.with(std::cell::Cell::get);
+        let stub = || {
+            let mut cmd = std::process::Command::new("/bin/sh");
+            cmd.args(["-c", r#"cat >/dev/null; printf '{"_v":"resolved"}'"#]);
+            cmd
+        };
+        let r = vals_filter_cmd(
+            &tera::Value::from("ref+echo://x"),
+            LoadBudget::unbounded(),
+            &Mutex::new(None),
+            stub,
+        )
+        .expect("the stub resolves the reference");
+        assert_eq!(r.as_str(), Some("resolved"));
+        assert_eq!(PROGRESS_CALLS.with(std::cell::Cell::get) - before, 1);
+    }
+
+    /// Task step retry spec § 4.6: every render reports one unit of
+    /// progress, success or failure, with or without `vals` (a render that
+    /// takes long on a large context is progress too). Both render entry
+    /// points: `render_template_with` (every value, condition and input
+    /// field) and `render_ref_template`.
+    #[test]
+    fn each_render_reports_render_progress() {
+        set_render_progress_hook(count_progress);
+        let before = PROGRESS_CALLS.with(std::cell::Cell::get);
+        let ctx = json!({"x": 1});
+        for _ in 0..3 {
+            assert_eq!(render_template("v{{ x + 1 }}", &ctx).unwrap(), "v2");
+        }
+        assert!(render_template("{{ 'x' | int }}", &ctx).is_err());
+        assert!(evaluate_condition("{{ x == 1 }}", &ctx).unwrap());
+        assert_eq!(render_ref_template("r{{ x }}", &ctx).unwrap(), "r1");
+        assert!(render_ref_template("{{ nope.deep }}", &ctx).is_err());
+        assert_eq!(PROGRESS_CALLS.with(std::cell::Cell::get) - before, 7);
     }
 
     #[test]

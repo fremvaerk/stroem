@@ -64,6 +64,7 @@ fn step(job_id: Uuid, name: &str, status: &str) -> NewJobStep {
         retry_jitter: false,
         action_workspace: None,
         action_revision: None,
+        input_template: None,
     }
 }
 

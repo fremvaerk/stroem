@@ -423,9 +423,12 @@ Returns job metadata and all steps with statuses.
 for a [cross-workspace](/guides/cross-workspace-references/) or ref'd
 action), `action_ref` the ref it was resolved through, and
 `task_workspace` / `task_ref` / `task_revision` the commit a `type: task`
-step's task runs at. A `type: task` step also lists its `child_jobs[]`
-(`id`, `workspace`, `task_name`, `status`, `created_at`, `ref`,
-`revision`).
+step's task runs at. A `type: task` step also lists its `child_jobs[]`,
+newest first (`id`, `workspace`, `task_name`, `status`, `created_at`, `ref`,
+`revision`, `attempt`). `attempt` is the step attempt that created the
+child, from `0`; with [retry on a `type: task`
+step](/guides/retry/#retry--task-actions) each attempt has its own child. It
+is `null` for a child that an older release created.
 
 `input_files[]` lists the [files](/guides/file-inputs/) that the job received, one entry per task-level `file` field, ordered by `field`: `field`, `file_id`, `name` (the original name), `size_bytes` and `content_type`. It is an empty array when the job has none. `field` and `file_id` are identifiers and are never masked; `name` and `content_type` are masked like other content. Download a file with [Download Input File](#download-input-file).
 
