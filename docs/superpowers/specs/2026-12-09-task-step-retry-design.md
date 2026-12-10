@@ -562,9 +562,8 @@ failure is only in `error_message`.
   and how to avoid it: `strategy: Recreate` during the upgrade (one replica
   is not enough: the chart's `RollingUpdate` has `maxSurge: 1`).
 - **Rollback**: no drain step. An older release has no wake-up, and its
-  dispatch ignores `retry_at`: a waiting row starts at the next event that
-  advances its job, and a waiting row whose job has no other live step stays
-  `ready`. The operations docs give a query that lists the candidate jobs
+  dispatch ignores `retry_at`: a waiting row can start only when something
+  advances its job, and it stays `ready` if nothing does. The operations docs give a query that lists the candidate jobs
   after the downgrade (every live job with a waiting row); the operator
   examines each before a cancel. The docs give no rule for the cancel and
   no promise of when the row starts.
