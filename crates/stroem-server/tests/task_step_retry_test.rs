@@ -1,12 +1,11 @@
 //! `retry:` on a `type: task` step (spec
-//! `docs/superpowers/specs/2026-12-09-task-step-retry-design.md`). With the
-//! server switch `task_step_retry` off, a task row is as in Phase A: no
-//! failure path retries it, a timeout fails the step and cancels its live
-//! child, and a child result never overwrites a step that is no longer
-//! `running`. With the switch on, a child failure or a timeout retries the
-//! step with a new child, and every write checks the attempt. Only the
-//! retry loop (`retry_wake`) creates a retry child; `wake_retries` runs one
-//! of its ticks.
+//! `docs/superpowers/specs/2026-12-09-task-step-retry-design.md`). A child
+//! failure or a timeout retries the step with a new child, and every write
+//! checks the attempt. Without a budget, or on a row without an input
+//! template (an older release created it), a timeout fails the step and
+//! cancels its live child, and a child result never overwrites a step that
+//! is no longer `running`. Only the retry loop (`retry_wake`) creates a
+//! retry child; `wake_retries` runs one of its ticks.
 
 use crate::common::capture::capture;
 use crate::common::pinned::{
@@ -146,13 +145,6 @@ tasks:
         retry:
           max_attempts: 3
           delay: 1s
-
-  # Action-level retry (on the `type: task` action) that times out.
-  action-retry-timeout:
-    flow:
-      run:
-        action: run-child-retrying
-        timeout: 1m
 
   # No retry: a timeout fails the step.
   plain-timeout:
@@ -330,7 +322,7 @@ tasks:
         sequential: true
         timeout: 1m
 
-  # Task step retry (switch on): a task step with a step-level retry.
+  # Task step retry: a task step with a step-level retry.
   retry-plain:
     flow:
       run:
@@ -581,6 +573,14 @@ tasks:
           max_attempts: 3
           delay: 1s
 
+  # The same loop without retry.
+  task-loop-timeout-plain:
+    flow:
+      fan:
+        action: run-child
+        for_each: [1, 2]
+        timeout: 1m
+
   # Differential beat tests (spec § 4.6): the same flow with fewer items.
   fan-child1:
     flow:
@@ -750,17 +750,12 @@ struct App {
 }
 
 async fn app() -> Result<App> {
-    app_with(false).await
-}
-
-/// The test app with the `task_step_retry` switch set.
-async fn app_with(task_step_retry: bool) -> Result<App> {
     let test_db = stroem_test_support::test_db().await;
-    app_on(test_db.pool.clone(), test_db.url, task_step_retry).await
+    app_on(test_db.pool.clone(), test_db.url).await
 }
 
-/// A replica on an existing database, with the `task_step_retry` switch set.
-async fn app_on(pool: PgPool, db_url: String, task_step_retry: bool) -> Result<App> {
+/// A replica on an existing database.
+async fn app_on(pool: PgPool, db_url: String) -> Result<App> {
     let tmp = TempDir::new()?;
     let log_dir = tmp.path().join("logs");
     std::fs::create_dir_all(&log_dir)?;
@@ -815,7 +810,6 @@ async fn app_on(pool: PgPool, db_url: String, task_step_retry: bool) -> Result<A
         default_job_timeout: None,
         workspace_reload: Default::default(),
         leader: Default::default(),
-        task_step_retry,
         pin_store: None,
     };
     let ws: WorkspaceConfig = serde_yaml::from_str(WORKSPACE)?;
@@ -901,7 +895,7 @@ async fn claim_and_report_on(
     assert_eq!(st, StatusCode::OK, "complete {name}: {body}");
 }
 
-/// What a timed-out `type: task` step with a retry budget left behind.
+/// What a timed-out `type: task` step left behind.
 #[derive(Debug, PartialEq)]
 struct Snapshot {
     step_status: String,
@@ -921,28 +915,21 @@ async fn snapshot(pool: &PgPool, parent: Uuid) -> Result<Snapshot> {
     })
 }
 
-/// The recovery step-timeout sweep fails a `type: task` step that has a
-/// retry budget instead of resetting it to `ready`, and cancels the live
-/// child. A later `advance` of the job (any event: a sibling step, a
-/// recovery tick) must not dispatch a second child.
-async fn timeout_never_retries_task_step(task: &str) -> Result<()> {
+/// The recovery step-timeout sweep fails a `type: task` step without a
+/// retry budget and cancels the live child. A later `advance` of the job
+/// (any event: a sibling step, a recovery tick) must not dispatch a second
+/// child.
+#[tokio::test]
+async fn timeout_without_a_budget_fails_the_task_step() -> Result<()> {
     let app = app().await?;
-    let parent = execute(&app, task).await?;
+    let parent = execute(&app, "plain-timeout").await?;
     let run = step(&app.pool, parent, "run").await?;
     assert_eq!(run.status, "running", "the task step is dispatched");
-    assert!(
-        run.max_retries.is_none(),
-        "a new type: task row carries no retry budget"
-    );
+    assert!(run.max_retries.is_none(), "no `retry:`, no budget");
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 1, "one child at dispatch");
     assert_eq!(kids[0].status, "pending");
 
-    // A row created by a pre-fix replica still carries the budget.
-    sqlx::query("UPDATE job_step SET max_retries = 2 WHERE job_id = $1 AND step_name = 'run'")
-        .bind(parent)
-        .execute(&app.pool)
-        .await?;
     backdate_start(&app.pool, parent, "run").await?;
     stroem_server::recovery::sweep_once(&app.state).await?;
     let after_sweep = snapshot(&app.pool, parent).await?;
@@ -974,19 +961,9 @@ async fn timeout_never_retries_task_step(task: &str) -> Result<()> {
     let log = job_log_text(&app.pool, &app.state, parent).await;
     assert!(
         !log.contains("[retry]"),
-        "a task step never retries, so no retry line: {log}"
+        "no budget, so no retry line: {log}"
     );
     Ok(())
-}
-
-#[tokio::test]
-async fn step_retry_on_task_step_is_not_taken_on_timeout() -> Result<()> {
-    timeout_never_retries_task_step("step-retry-timeout").await
-}
-
-#[tokio::test]
-async fn action_retry_on_task_action_is_not_taken_on_timeout() -> Result<()> {
-    timeout_never_retries_task_step("action-retry-timeout").await
 }
 
 /// A child that finishes after a timeout failed its parent step does not
@@ -1120,30 +1097,6 @@ async fn task_level_retry_of_parent_fires_when_child_fails() -> Result<()> {
     assert_eq!(retry.retry_of_job_id, Some(parent));
     assert_eq!(retry.task_name, "parent-task-retry");
     assert!(retry.parent_job_id.is_none(), "the retry is top-level");
-    Ok(())
-}
-
-/// Step-level `retry:` on a `type: task` step is not taken when the child
-/// fails: the step fails on its first attempt, no second child.
-#[tokio::test]
-async fn step_retry_on_task_step_is_not_taken_when_child_fails() -> Result<()> {
-    let app = app().await?;
-    let parent = execute(&app, "parent-step-retry").await?;
-    let child = children(&app.pool, parent).await?[0].job_id;
-    let worker = register_worker(&app.router, &["script"]).await;
-    claim_and_report(
-        &app,
-        &worker,
-        child,
-        "boom",
-        json!({"exit_code": 1, "error": "boom"}),
-    )
-    .await;
-
-    let run = step(&app.pool, parent, "run").await?;
-    assert_eq!((run.status.as_str(), run.retry_attempt), ("failed", 0));
-    assert_eq!(children(&app.pool, parent).await?.len(), 1);
-    assert_eq!(job(&app.pool, parent).await?.status, "failed");
     Ok(())
 }
 
@@ -1284,13 +1237,13 @@ async fn for_each_timeout_applies_per_instance_not_to_the_loop() -> Result<()> {
     Ok(())
 }
 
-/// A `for_each` over a `type: task` action: the placeholder neither times
-/// out nor retries (no child of its own); a timed-out instance fails without
-/// a retry and its child is cancelled, the other instance runs on.
+/// A `for_each` over a `type: task` action without `retry:`: the
+/// placeholder does not time out (no child of its own); a timed-out instance
+/// fails and its child is cancelled, the other instance runs on.
 #[tokio::test]
 async fn task_loop_timeout_fails_only_the_instance() -> Result<()> {
     let app = app().await?;
-    let parent = execute(&app, "task-loop-timeout").await?;
+    let parent = execute(&app, "task-loop-timeout-plain").await?;
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 2, "one child per instance");
 
@@ -1480,7 +1433,7 @@ async fn advance_in_retry_scope(app: &App, job_id: Uuid) -> Result<()> {
 /// T20: a dispatch failure (render error) fails the step; it is not retried.
 #[tokio::test]
 async fn dispatch_render_failure_fails_the_step_without_retry() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "render-fail").await?;
     let run = step(&app.pool, parent, "run").await?;
     assert_eq!(run.status, "failed", "{:?}", run.error_message);
@@ -1493,7 +1446,7 @@ async fn dispatch_render_failure_fails_the_step_without_retry() -> Result<()> {
 /// `cancelled`, not `failed`, and the retry loop creates no child.
 #[tokio::test]
 async fn parent_cancel_while_a_retry_waits_cancels_the_row() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     assert_eq!(children(&app.pool, parent).await?.len(), 1);
     schedule_retry(&app.pool, parent, "run", 1, 3600).await?;
@@ -1515,7 +1468,7 @@ async fn parent_cancel_while_a_retry_waits_cancels_the_row() -> Result<()> {
 /// child is created and the row is left to the cancellation.
 #[tokio::test]
 async fn dispatch_after_the_parent_turned_terminal_creates_no_child() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     schedule_retry(&app.pool, parent, "run", 1, -1).await?;
     // The cancel's job write committed; its step writes have not run yet.
@@ -1589,7 +1542,7 @@ async fn wait_for_a_lock_waiter(pool: &PgPool, done: &std::sync::atomic::AtomicB
 /// The claim sees the job terminal: no child, the row is left as it was.
 #[tokio::test]
 async fn a_cancel_that_commits_during_the_dispatch_wins_over_the_claim() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     assert_eq!(children(&app.pool, parent).await?.len(), 1);
     schedule_retry(&app.pool, parent, "run", 1, -1).await?;
@@ -1688,11 +1641,8 @@ async fn record_the_parent_at_each_child_suspension(pool: &PgPool) -> Result<()>
 /// a child that finishes during its own initialisation can settle the
 /// parent only from `running`. The child here suspends three approvals in
 /// its initialisation; each suspension records the parent.
-async fn the_parent_runs_before_its_task_child_initialises(
-    task_step_retry: bool,
-    task: &str,
-) -> Result<()> {
-    let app = app_with(task_step_retry).await?;
+async fn the_parent_runs_before_its_task_child_initialises(task: &str) -> Result<()> {
+    let app = app().await?;
     record_the_parent_at_each_child_suspension(&app.pool).await?;
     let parent = execute(&app, task).await?;
     assert_eq!(children(&app.pool, parent).await?.len(), 1);
@@ -1705,13 +1655,13 @@ async fn the_parent_runs_before_its_task_child_initialises(
 }
 
 #[tokio::test]
-async fn the_parent_runs_before_its_task_child_initialises_switch_off() -> Result<()> {
-    the_parent_runs_before_its_task_child_initialises(false, "plain-gates").await
+async fn the_parent_runs_before_its_task_child_initialises_without_retry() -> Result<()> {
+    the_parent_runs_before_its_task_child_initialises("plain-gates").await
 }
 
 #[tokio::test]
-async fn the_parent_runs_before_its_task_child_initialises_switch_on() -> Result<()> {
-    the_parent_runs_before_its_task_child_initialises(true, "retry-three-gates").await
+async fn the_parent_runs_before_its_task_child_initialises_with_retry() -> Result<()> {
+    the_parent_runs_before_its_task_child_initialises("retry-three-gates").await
 }
 
 /// Task step retry spec § 4.2: only a claim that wins starts the parent
@@ -1719,8 +1669,8 @@ async fn the_parent_runs_before_its_task_child_initialises_switch_on() -> Result
 /// dispatcher waits to claim the row while a cancel's step write holds it,
 /// and the cancel commits: the claim loses, no child exists, and the parent
 /// is still `pending`, without a start time.
-async fn a_lost_claim_does_not_start_the_parent(task_step_retry: bool, task: &str) -> Result<()> {
-    let app = app_with(task_step_retry).await?;
+async fn a_lost_claim_does_not_start_the_parent(task: &str) -> Result<()> {
+    let app = app().await?;
     let parent = execute(&app, task).await?;
     // Back to a `pending` parent whose root task row was never dispatched.
     sqlx::query("DELETE FROM job WHERE parent_job_id = $1")
@@ -1798,13 +1748,13 @@ async fn a_lost_claim_does_not_start_the_parent(task_step_retry: bool, task: &st
 }
 
 #[tokio::test]
-async fn a_lost_claim_does_not_start_the_parent_switch_off() -> Result<()> {
-    a_lost_claim_does_not_start_the_parent(false, "plain").await
+async fn a_lost_claim_does_not_start_the_parent_without_retry() -> Result<()> {
+    a_lost_claim_does_not_start_the_parent("plain").await
 }
 
 #[tokio::test]
-async fn a_lost_claim_does_not_start_the_parent_switch_on() -> Result<()> {
-    a_lost_claim_does_not_start_the_parent(true, "retry-plain").await
+async fn a_lost_claim_does_not_start_the_parent_with_retry() -> Result<()> {
+    a_lost_claim_does_not_start_the_parent("retry-plain").await
 }
 
 /// T22: a child creation error before the commit fails the row from
@@ -1812,7 +1762,7 @@ async fn a_lost_claim_does_not_start_the_parent_switch_on() -> Result<()> {
 /// without a child.
 #[tokio::test]
 async fn child_creation_error_fails_the_row_from_ready() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "creation-error").await?;
     let run = step(&app.pool, parent, "run").await?;
     assert_eq!(run.status, "failed");
@@ -1827,7 +1777,7 @@ async fn child_creation_error_fails_the_row_from_ready() -> Result<()> {
 /// carries the attempt it was created for.
 #[tokio::test]
 async fn retry_renders_the_input_template_not_the_display_copy() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "raw-literal").await?;
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 1);
@@ -1859,7 +1809,7 @@ async fn retry_renders_the_input_template_not_the_display_copy() -> Result<()> {
 /// outside its scope leaves a due row at attempt 1 `ready`.
 #[tokio::test]
 async fn retry_row_is_dispatched_only_inside_the_retry_scope() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     schedule_retry(&app.pool, parent, "run", 1, -1).await?;
     app.state.settlement().advance(parent).await?;
@@ -1882,7 +1832,7 @@ async fn retry_row_is_dispatched_only_inside_the_retry_scope() -> Result<()> {
 /// future is not dispatched, even inside the retry scope.
 #[tokio::test]
 async fn retry_row_not_yet_due_is_not_dispatched() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     schedule_retry(&app.pool, parent, "run", 1, 3600).await?;
     advance_in_retry_scope(&app, parent).await?;
@@ -1895,7 +1845,7 @@ async fn retry_row_not_yet_due_is_not_dispatched() -> Result<()> {
 /// timeout bug before Phase A left it `ready`.
 #[tokio::test]
 async fn ready_for_each_placeholder_gets_no_child() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "task-loop-timeout").await?;
     sqlx::query("UPDATE job_step SET status = 'ready' WHERE job_id = $1 AND step_name = 'fan'")
         .bind(parent)
@@ -1963,7 +1913,7 @@ fn failed_run() -> Value {
 /// names the first child.
 #[tokio::test]
 async fn child_fails_once_then_the_retry_child_succeeds() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let first = children(&app.pool, parent).await?[0].job_id;
@@ -2039,7 +1989,7 @@ async fn api_child_jobs(app: &App, job_id: Uuid, name: &str) -> Vec<Value> {
 /// content (`child_jobs` holds identifiers only).
 #[tokio::test]
 async fn job_detail_child_jobs_carry_the_attempt() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
     fail_child(&app, first, "work").await?;
@@ -2085,7 +2035,7 @@ async fn job_detail_child_jobs_carry_the_attempt() -> Result<()> {
 /// completes.
 #[tokio::test]
 async fn every_attempt_fails_and_each_child_fires_its_on_error() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
 
     let parent = execute(&app, "retry-two-fails").await?;
@@ -2129,7 +2079,7 @@ async fn every_attempt_fails_and_each_child_fires_its_on_error() -> Result<()> {
 /// out-of-range `max_attempts: 50` is clamped to 10 executions (D9).
 #[tokio::test]
 async fn action_level_retry_on_a_task_action_retries() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let parent = execute(&app, "action-retry").await?;
     assert_eq!(step(&app.pool, parent, "run").await?.max_retries, Some(2));
@@ -2148,7 +2098,7 @@ async fn action_level_retry_on_a_task_action_retries() -> Result<()> {
 /// next attempt's step is `running`, and that cancel leaves it `running`.
 #[tokio::test]
 async fn timeout_retries_with_a_new_child() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
 
     // Through the sweep: Phase 2 schedules the retry, Phase 2.1 cancels the
     // earlier child (its step is `ready`).
@@ -2215,7 +2165,7 @@ async fn timeout_retries_with_a_new_child() -> Result<()> {
 /// not settle the step; the current child's result does.
 #[tokio::test]
 async fn stale_child_result_does_not_settle_the_next_attempt() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let parent = execute(&app, "step-retry-timeout").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
@@ -2271,7 +2221,7 @@ async fn stale_child_result_does_not_settle_the_next_attempt() -> Result<()> {
 /// child's late propagation changes nothing.
 #[tokio::test]
 async fn timeout_over_a_cancelled_child_fails_without_retry() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let parent = execute(&app, "step-retry-timeout").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
@@ -2321,7 +2271,7 @@ async fn timeout_over_a_cancelled_child_fails_without_retry() -> Result<()> {
 /// the other instance and the placeholder do not.
 #[tokio::test]
 async fn task_loop_retries_only_the_failed_instance() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let parent = execute(&app, "task-loop-retry").await?;
     let kids = children(&app.pool, parent).await?;
@@ -2373,12 +2323,11 @@ async fn task_loop_retries_only_the_failed_instance() -> Result<()> {
     Ok(())
 }
 
-/// T27 (a): a row without a template (created with the switch off) never
-/// retries, on a child failure or a timeout, even with the switch on and a
-/// budget on the row.
+/// T27 (a): a row without a template (an older release created it) never
+/// retries, on a child failure or a timeout, even with a budget on the row.
 #[tokio::test]
 async fn row_without_template_never_retries() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let drop_template = |pool: PgPool, job_id: Uuid| async move {
         sqlx::query(
@@ -2412,7 +2361,7 @@ async fn row_without_template_never_retries() -> Result<()> {
 /// that child.
 #[tokio::test]
 async fn unstamped_child_settles_an_attempt_0_row() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let parent = execute(&app, "retry-plain").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
@@ -2431,7 +2380,7 @@ async fn unstamped_child_settles_an_attempt_0_row() -> Result<()> {
 /// attempt-1 child settles the step.
 #[tokio::test]
 async fn legacy_row_dispatched_by_this_release_settles_from_its_stamped_child() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let parent = execute(&app, "retry-plain").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
@@ -2461,7 +2410,7 @@ async fn legacy_row_dispatched_by_this_release_settles_from_its_stamped_child() 
 /// attempt 0), and the step fails at its own step timeout, without retry.
 #[tokio::test]
 async fn legacy_row_with_only_unstamped_children_fails_at_its_timeout() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "step-retry-timeout").await?;
     schedule_retry(&app.pool, parent, "run", 1, -1).await?;
     sqlx::query("UPDATE job_step SET input_template = NULL WHERE job_id = $1")
@@ -2497,8 +2446,9 @@ async fn legacy_row_with_only_unstamped_children_fails_at_its_timeout() -> Resul
 /// row to `ready` after the job's creation; then `create_retry_job`'s delay
 /// update reaches it; the row is at attempt 0 with a future `retry_at`; the
 /// next ordinary `advance` creates its child and the claim accepts it.
-async fn promoted_task_row_ignores_the_retry_jobs_delay(task_step_retry: bool) -> Result<()> {
-    let app = app_with(task_step_retry).await?;
+#[tokio::test]
+async fn promoted_task_row_ignores_the_retry_jobs_delay() -> Result<()> {
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let first = execute(&app, "gated-task-retry").await?;
     claim_and_report(&app, &worker, first, "first", failed_run()).await;
@@ -2547,23 +2497,13 @@ async fn promoted_task_row_ignores_the_retry_jobs_delay(task_step_retry: bool) -
     Ok(())
 }
 
-#[tokio::test]
-async fn promoted_task_row_ignores_the_retry_jobs_delay_switch_on() -> Result<()> {
-    promoted_task_row_ignores_the_retry_jobs_delay(true).await
-}
-
-#[tokio::test]
-async fn promoted_task_row_ignores_the_retry_jobs_delay_switch_off() -> Result<()> {
-    promoted_task_row_ignores_the_retry_jobs_delay(false).await
-}
-
 /// T23 (cross-workspace connection): the step passes a connection NAME into
 /// another workspace's connection-typed input. The retry renders the stored
 /// template, so attempt 2 passes the name again, and both children get the
 /// owner's shared connection.
 #[tokio::test]
 async fn cross_workspace_connection_name_renders_the_same_on_the_retry() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "xws-conn-retry").await?;
     let run = step(&app.pool, parent, "run").await?;
     let kids = children(&app.pool, parent).await?;
@@ -2605,7 +2545,7 @@ async fn cross_workspace_connection_name_renders_the_same_on_the_retry() -> Resu
 /// after creation changes neither attempt.
 #[tokio::test]
 async fn flow_edit_after_creation_changes_no_attempt() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let worker = register_worker(&app.router, &["script"]).await;
     let parent = execute(&app, "after-work").await?;
 
@@ -2655,7 +2595,7 @@ async fn flow_edit_after_creation_changes_no_attempt() -> Result<()> {
 /// T26: a `type: file` input reaches the retry child.
 #[tokio::test]
 async fn file_input_reaches_the_retry_child() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let body: futures_core::stream::BoxStream<'static, anyhow::Result<bytes::Bytes>> = Box::pin(
         futures_util::stream::iter(vec![Ok(bytes::Bytes::from_static(b"a,b\n"))]),
     );
@@ -2713,53 +2653,31 @@ async fn file_input_reaches_the_retry_child() -> Result<()> {
     Ok(())
 }
 
-/// T28 (switch off): a new task row gets no budget and no template, and a
-/// child failure fails it (Phase A).
+/// T28 (placeholder): a `for_each` placeholder decides for its instances. A
+/// placeholder without a template (an older release created it) expands
+/// into instances without one, and they never retry, even with a budget.
 #[tokio::test]
-async fn switch_off_writes_no_budget_or_template() -> Result<()> {
-    let app = app_with(false).await?;
-    let parent = execute(&app, "retry-plain").await?;
-    let run = step(&app.pool, parent, "run").await?;
-    assert_eq!(run.max_retries, None);
-    assert_eq!(run.input_template, None);
-    let child = children(&app.pool, parent).await?[0].job_id;
-    fail_child(&app, child, "work").await?;
-    let run = step(&app.pool, parent, "run").await?;
-    assert_eq!((run.status.as_str(), run.retry_attempt), ("failed", 0));
-    assert_eq!(children(&app.pool, parent).await?.len(), 1);
-    Ok(())
-}
+async fn loop_without_a_template_expands_into_instances_that_never_retry() -> Result<()> {
+    let app = app().await?;
+    let parent = execute(&app, "gated-loop").await?;
+    sqlx::query(
+        "UPDATE job_step SET input_template = NULL WHERE job_id = $1 AND step_name = 'fan'",
+    )
+    .bind(parent)
+    .execute(&app.pool)
+    .await?;
 
-/// T28 (placeholder): a `for_each` placeholder created with the switch on
-/// decides for its instances. A replica with the switch off expands it, and
-/// its instance still retries.
-#[tokio::test]
-async fn loop_created_with_the_switch_on_retries_after_it_went_off() -> Result<()> {
-    let db = stroem_test_support::test_db().await;
-    let on = app_on(db.pool.clone(), db.url.clone(), true).await?;
-    let off = app_on(db.pool.clone(), db.url, false).await?;
-    let parent = execute(&on, "gated-loop").await?;
-    assert!(step(&on.pool, parent, "fan")
-        .await?
-        .input_template
-        .is_some());
-
-    let worker = register_worker(&off.router, &["script"]).await;
-    claim_and_report(&off, &worker, parent, "first", json!({"exit_code": 0})).await;
-    let inst = step(&off.pool, parent, "fan[0]").await?;
+    let worker = register_worker(&app.router, &["script"]).await;
+    claim_and_report(&app, &worker, parent, "first", json!({"exit_code": 0})).await;
+    let inst = step(&app.pool, parent, "fan[0]").await?;
     assert_eq!(inst.status, "running", "{:?}", inst.error_message);
     assert_eq!(inst.max_retries, Some(2));
-    assert!(inst.input_template.is_some());
-    let child = children(&off.pool, parent).await?[0].job_id;
-    fail_child(&off, child, "work").await?;
-    let inst = step(&off.pool, parent, "fan[0]").await?;
-    assert_eq!((inst.status.as_str(), inst.retry_attempt), ("ready", 1));
-
-    wake_retries(&off, parent).await?;
-    let kids = children(&off.pool, parent).await?;
-    assert_eq!(kids.len(), 2);
-    assert_eq!(kids[1].parent_step_attempt, Some(1));
-    assert_eq!(kids[1].parent_step_name.as_deref(), Some("fan[0]"));
+    assert!(inst.input_template.is_none());
+    let child = children(&app.pool, parent).await?[0].job_id;
+    fail_child(&app, child, "work").await?;
+    let inst = step(&app.pool, parent, "fan[0]").await?;
+    assert_eq!((inst.status.as_str(), inst.retry_attempt), ("failed", 0));
+    assert_eq!(children(&app.pool, parent).await?.len(), 1);
     Ok(())
 }
 
@@ -2858,14 +2776,13 @@ const TR_MAIN_TASKS: &str = r#"
         depends_on: [first]
 "#;
 
-async fn tr_fixture(task_step_retry: bool) -> Result<PinnedFixture> {
+async fn tr_fixture() -> Result<PinnedFixture> {
     assert_eq!(ETL_MAIN.matches("\nactions:\n").count(), 1);
     pinned_workspace_fixture(PinnedFixtureOpts {
         etl_main: Some(format!(
             "{}{TR_MAIN_TASKS}",
             ETL_MAIN.replacen("\nactions:\n", TR_MAIN_ACTIONS, 1)
         )),
-        task_step_retry,
         ..Default::default()
     })
     .await
@@ -2881,7 +2798,7 @@ async fn execute_etl(router: &axum::Router, task: &str) -> Result<Uuid> {
 /// although the branch has moved on since.
 #[tokio::test]
 async fn pinned_task_step_retries_at_the_same_revision() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let parent = execute_etl(&fx.router, "retry-pinned").await?;
     let kids = children(&fx.pool, parent).await?;
     assert_eq!(
@@ -2919,23 +2836,33 @@ async fn pinned_task_step_retries_at_the_same_revision() -> Result<()> {
     Ok(())
 }
 
-/// T25 (templated ref): the switch at the row's creation decides, not the
-/// switch at its resolve. A deferred row created with the switch off and
-/// resolved by a replica with it on does not retry; the same row created
-/// with the switch on does.
+/// T25 (templated ref): the row's creation decides, not its resolve. A
+/// deferred row without a template (an older release created it) does not
+/// retry after this release resolves it; the same row created by this
+/// release does.
 #[tokio::test]
-async fn templated_ref_row_created_with_the_switch_off_does_not_retry() -> Result<()> {
-    let fx = tr_fixture(false).await?;
-    let on = fx.second_replica_with(true).await?;
-    let worker = register_worker(&on.router, &["script"]).await;
-    for (created_on, retries) in [(&fx.router, false), (&on.router, true)] {
-        let job_id = execute_etl(created_on, "retry-deferred-later").await?;
-        assert_eq!(
-            step(&fx.pool, job_id, "call").await?.action_type,
-            "deferred"
+async fn templated_ref_row_without_a_template_does_not_retry() -> Result<()> {
+    let fx = tr_fixture().await?;
+    let worker = register_worker(&fx.router, &["script"]).await;
+    for retries in [false, true] {
+        let job_id = execute_etl(&fx.router, "retry-deferred-later").await?;
+        let call = step(&fx.pool, job_id, "call").await?;
+        assert_eq!(call.action_type, "deferred");
+        assert!(
+            call.input_template.is_some(),
+            "a deferred row keeps its template"
         );
+        if !retries {
+            sqlx::query(
+                "UPDATE job_step SET input_template = NULL \
+                 WHERE job_id = $1 AND step_name = 'call'",
+            )
+            .bind(job_id)
+            .execute(&fx.pool)
+            .await?;
+        }
         claim_and_report_on(
-            &on.router,
+            &fx.router,
             &worker,
             job_id,
             "first",
@@ -2951,7 +2878,7 @@ async fn templated_ref_row_created_with_the_switch_off_does_not_retry() -> Resul
         assert_eq!(call.input_template.is_some(), retries);
         let kids = children(&fx.pool, job_id).await?;
         assert_eq!(kids.len(), 1);
-        fail_child_on(&fx.pool, &on.state, kids[0].job_id, "a").await?;
+        fail_child_on(&fx.pool, &fx.state, kids[0].job_id, "a").await?;
         let call = step(&fx.pool, job_id, "call").await?;
         if retries {
             assert_eq!(call.max_retries, Some(2));
@@ -2969,7 +2896,7 @@ async fn templated_ref_row_created_with_the_switch_off_does_not_retry() -> Resul
 /// would now render a branch: the second child stays unpinned.
 #[tokio::test]
 async fn empty_templated_task_ref_stays_unpinned_on_the_retry() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let parent = execute_etl(&fx.router, "retry-empty-ref").await?;
     let call = step(&fx.pool, parent, "call").await?;
     assert_eq!(call.status, "running", "{:?}", call.error_message);
@@ -3090,7 +3017,7 @@ async fn break_template(pool: &PgPool, job_id: Uuid) -> Result<()> {
 /// retry loop creates retry children); the loop's tick does, once due.
 #[tokio::test]
 async fn only_the_retry_loop_dispatches_a_retry_and_only_once_due() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-with-siblings").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
     fail_child(&app, first, "work").await?;
@@ -3121,7 +3048,7 @@ async fn only_the_retry_loop_dispatches_a_retry_and_only_once_due() -> Result<()
 /// T18: one tick advances a job once, however many of its rows are due.
 #[tokio::test]
 async fn one_tick_advances_a_job_once_for_all_its_due_rows() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "task-loop-retry").await?;
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 2);
@@ -3139,7 +3066,7 @@ async fn one_tick_advances_a_job_once_for_all_its_due_rows() -> Result<()> {
 /// job the next tick goes on after it, then wraps.
 #[tokio::test]
 async fn a_wake_that_cannot_dispatch_does_not_hold_the_cursor() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let mut jobs = Vec::new();
     for _ in 0..2 {
         let parent = execute(&app, "retry-plain").await?;
@@ -3177,7 +3104,7 @@ async fn a_wake_that_cannot_dispatch_does_not_hold_the_cursor() -> Result<()> {
 /// the next job.
 #[tokio::test]
 async fn a_wake_that_errors_does_not_stop_the_tick() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let mut jobs = Vec::new();
     for _ in 0..2 {
         let parent = execute(&app, "retry-and-chain").await?;
@@ -3231,7 +3158,7 @@ CREATE TRIGGER t18_fail BEFORE UPDATE ON job_step
 /// `ready`; the tick dispatches it.
 #[tokio::test]
 async fn recovery_never_dispatches_a_retry() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     let stale = children(&app.pool, parent).await?[0].job_id;
     // A timeout retried the step while its child 0 still runs.
@@ -3252,7 +3179,7 @@ async fn recovery_never_dispatches_a_retry() -> Result<()> {
 /// is dispatched too (the scope is the task, not the job).
 #[tokio::test]
 async fn a_due_row_reached_by_propagation_inside_the_scope_is_dispatched() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "two-task-steps").await?;
     let kids = children(&app.pool, parent).await?;
     assert_eq!(kids.len(), 2);
@@ -3278,7 +3205,7 @@ async fn a_due_row_reached_by_propagation_inside_the_scope_is_dispatched() -> Re
 /// the step through the tick.
 #[tokio::test]
 async fn a_retry_child_that_settles_at_creation_settles_the_step() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
     fail_child(&app, first, "work").await?;
@@ -3308,7 +3235,7 @@ async fn a_retry_child_that_settles_at_creation_settles_the_step() -> Result<()>
 /// promotes and suspends its approval successor.
 #[tokio::test]
 async fn a_render_failure_at_the_wake_promotes_an_approval_successor() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-then-gate").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
     fail_child(&app, first, "work").await?;
@@ -3328,7 +3255,7 @@ async fn a_render_failure_at_the_wake_promotes_an_approval_successor() -> Result
 /// job and propagates to its parent.
 #[tokio::test]
 async fn a_render_failure_at_the_wake_settles_a_nested_job_and_propagates() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let top = execute(&app, "nest-retry-plain").await?;
     let mid = children(&app.pool, top).await?[0].job_id;
     let leaf = children(&app.pool, mid).await?[0].job_id;
@@ -3347,7 +3274,7 @@ async fn a_render_failure_at_the_wake_settles_a_nested_job_and_propagates() -> R
 /// T21: a tick after the parent's cancel creates no child.
 #[tokio::test]
 async fn a_tick_after_the_parents_cancel_creates_no_child() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
     fail_child(&app, first, "work").await?;
@@ -3363,7 +3290,7 @@ async fn a_tick_after_the_parents_cancel_creates_no_child() -> Result<()> {
 /// once per grandchild created (1 vs 3 grandchildren).
 #[tokio::test]
 async fn beats_per_grandchild_created_in_a_retry_childs_initialisation() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (_, one) = retry_child_beats(&app, "retry-fan1").await?;
     let (kid, three) = retry_child_beats(&app, "retry-fan").await?;
     assert_eq!(children(&app.pool, kid).await?.len(), 3);
@@ -3380,7 +3307,7 @@ async fn beats_per_grandchild_created_in_a_retry_childs_initialisation() -> Resu
 /// rows).
 #[tokio::test]
 async fn beats_per_row_of_a_batch_that_fails_to_render() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let mut beats = Vec::new();
     for (task, rows) in [("task-loop-retry", 2), ("task-loop-retry3", 3)] {
         let parent = execute(&app, task).await?;
@@ -3408,7 +3335,7 @@ async fn beats_per_row_of_a_batch_that_fails_to_render() -> Result<()> {
 /// child of 1 vs 3 flow steps).
 #[tokio::test]
 async fn beats_per_flow_step_prepared_by_the_creator() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (_, one) = retry_child_beats(&app, "retry-plain").await?;
     let (_, three) = retry_child_beats(&app, "retry-three-steps").await?;
     // Per flow step (1): its preparation (`job_creator.rs` flow step).
@@ -3471,7 +3398,7 @@ async fn file_retry_beats(app: &App, task: &str, fields: &[&str]) -> Result<u64>
 /// transaction): 1 vs 2 fields.
 #[tokio::test]
 async fn beats_scale_with_the_file_fields_of_a_retry_child() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let one = file_retry_beats(&app, "file-retry", &["data_file"]).await?;
     let two = file_retry_beats(&app, "file2-retry", &["data_file", "extra_file"]).await?;
     // Per field (2): its attachment (`input_files/accept.rs`) and its
@@ -3503,7 +3430,7 @@ async fn fan_retry_beats(app: &App, task: &str, rows: i64) -> Result<u64> {
 /// statement: 1 001 rows take two statements, 1 000 rows one.
 #[tokio::test]
 async fn beats_per_insert_chunk_of_a_retry_childs_loop() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let one_chunk = fan_retry_beats(&app, "retry-fan1000", 1000).await?;
     let two_chunks = fan_retry_beats(&app, "retry-fan1001", 1001).await?;
     // Per insert statement (1): the progress callback (`cascade.rs`
@@ -3517,7 +3444,7 @@ async fn beats_per_insert_chunk_of_a_retry_childs_loop() -> Result<()> {
 /// passes (the second finds nothing); a row that is not due takes one.
 #[tokio::test]
 async fn beats_per_task_dispatch_pass() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let cfg = app
         .state
         .workspaces
@@ -3559,7 +3486,7 @@ async fn beats_per_task_dispatch_pass() -> Result<()> {
 /// per approval (1 vs 3 approvals).
 #[tokio::test]
 async fn beats_per_approval_suspended_in_a_retry_childs_initialisation() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (_, one) = retry_child_beats(&app, "retry-one-gate").await?;
     let (kid, three) = retry_child_beats(&app, "retry-three-gates").await?;
     for g in ["g1", "g2", "g3"] {
@@ -3577,7 +3504,7 @@ async fn beats_per_approval_suspended_in_a_retry_childs_initialisation() -> Resu
 /// `on_suspended` hooks of the newly suspended steps (1 vs 3 approvals).
 #[tokio::test]
 async fn beats_per_approval_suspended_and_announced_by_an_advance() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (_, one) = beats_after_first(&app, "gate-after-work").await?;
     let (job_id, three) = beats_after_first(&app, "gates-after-work").await?;
     for g in ["g1", "g2", "g3"] {
@@ -3619,7 +3546,7 @@ async fn reconcile_beats(app: &App, task: &str, steps: &[&str]) -> Result<u64> {
 /// descendant (1 vs 3).
 #[tokio::test]
 async fn beats_per_descendant_reconciled() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let one = reconcile_beats(&app, "plain", &["run"]).await?;
     let three = reconcile_beats(&app, "three-task-steps", &["a", "b", "c"]).await?;
     // Per descendant (7): the advance that its propagation runs (a dispatch
@@ -3636,7 +3563,7 @@ async fn beats_per_descendant_reconciled() -> Result<()> {
 /// render: 2 vs 4 conditional steps that one cascade promotes.
 #[tokio::test]
 async fn beats_per_when_rendered_by_the_cascade() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (_, two) = beats_after_first(&app, "when2").await?;
     let (job_id, four) = beats_after_first(&app, "when4").await?;
     for c in ["c1", "c2", "c3", "c4"] {
@@ -3653,7 +3580,7 @@ async fn beats_per_when_rendered_by_the_cascade() -> Result<()> {
 /// conditional loops that one cascade expands.
 #[tokio::test]
 async fn beats_per_loop_rendered_by_the_cascade() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (_, one) = beats_after_first(&app, "loops1").await?;
     let (job_id, three) = beats_after_first(&app, "loops3").await?;
     for l in ["l1", "l2", "l3"] {
@@ -3706,7 +3633,7 @@ async fn skip_apply_beats(
 #[tokio::test]
 async fn beats_per_skip_statement_of_the_cascade() -> Result<()> {
     use stroem_server::cascade::SkipReason;
-    let app = app_with(true).await?;
+    let app = app().await?;
     let one = skip_apply_beats(&app, [SkipReason::Condition, SkipReason::Condition]).await?;
     let two = skip_apply_beats(&app, [SkipReason::Condition, SkipReason::Unreachable]).await?;
     // Per statement (1): the skip bucket (`cascade.rs` apply).
@@ -3720,7 +3647,7 @@ async fn beats_per_skip_statement_of_the_cascade() -> Result<()> {
 /// false `when`.
 #[tokio::test]
 async fn beats_per_pass_of_a_cascade_skip_chain() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (_, two) = beats_after_first(&app, "skipchain2").await?;
     let (job_id, five) = beats_after_first(&app, "skipchain5").await?;
     for s in ["head", "s2", "s3", "s4", "s5"] {
@@ -3769,7 +3696,7 @@ async fn beats_per_vals_call_of_a_render() -> Result<()> {
 /// 1 field.
 #[tokio::test]
 async fn beats_per_template_field_rendered_by_a_retry() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let (one_kid, one) = retry_child_beats(&app, "retry-fields1").await?;
     let (four_kid, four) = retry_child_beats(&app, "retry-fields4").await?;
     let one_input = JobRepo::get(&app.pool, one_kid)
@@ -3794,7 +3721,7 @@ async fn beats_per_template_field_rendered_by_a_retry() -> Result<()> {
 /// T18b: outside the scope nothing beats.
 #[tokio::test]
 async fn nothing_beats_outside_the_scope() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-three-steps").await?;
     schedule_retry(&app.pool, parent, "run", 1, -1).await?;
     app.state.settlement().advance(parent).await?;
@@ -3813,7 +3740,7 @@ async fn nothing_beats_outside_the_scope() -> Result<()> {
 /// creates no child.
 #[tokio::test]
 async fn the_retry_loop_dispatches_on_the_leader_and_beats_on_a_standby() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let parent = execute(&app, "retry-plain").await?;
     let first = children(&app.pool, parent).await?[0].job_id;
     fail_child(&app, first, "work").await?;
@@ -3876,7 +3803,7 @@ fn legacy_warnings(captured: &crate::common::capture::Captured) -> Vec<String> {
 /// a row of this release in retry backoff.
 #[tokio::test]
 async fn the_leader_warns_about_legacy_rows_only() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let ours = execute(&app, "retry-plain").await?;
     schedule_retry(&app.pool, ours, "run", 1, 3600).await?;
     let legacy = execute(&app, "retry-plain").await?;
@@ -3925,7 +3852,7 @@ async fn legacy_row(app: &App) -> Result<Uuid> {
 /// row: 1 vs 4 legacy rows.
 #[tokio::test]
 async fn the_legacy_scan_beats_per_row_warned() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let hb = Arc::clone(&app.state.background_tasks.retry_wake_beat);
     let scan_beats = || async {
         let before = hb.beats();
@@ -3954,7 +3881,7 @@ async fn the_legacy_scan_beats_per_row_warned() -> Result<()> {
 /// in the process.
 #[tokio::test]
 async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     // Live at attempt 0 (its child runs) until it turns legacy after the
     // scan, below.
     let late = execute(&app, "retry-plain").await?;
@@ -4033,7 +3960,7 @@ async fn a_failed_legacy_scan_runs_no_tick_and_is_tried_again() -> Result<()> {
 /// the new leader, and the cursor stays at the last job done.
 #[tokio::test]
 async fn a_tick_stops_at_a_lost_leadership() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     let mut jobs = Vec::new();
     for _ in 0..2 {
         let parent = execute(&app, "retry-plain").await?;
@@ -4113,7 +4040,6 @@ async fn tr_wake_fixture() -> Result<PinnedFixture> {
             ETL_MAIN.replacen("\nactions:\n", TR_MAIN_ACTIONS, 1)
         )),
         etl_release: Some(tr_release()),
-        task_step_retry: true,
         ..Default::default()
     })
     .await
@@ -4186,7 +4112,7 @@ async fn a_transient_pin_error_leaves_the_row_due_and_the_tick_goes_on() -> Resu
     make_due(&fx.pool, mid).await?;
     make_due(&fx.pool, other).await?;
 
-    let cold = fx.second_replica_with(true).await?;
+    let cold = fx.second_replica().await?;
     fx.etl.break_remote();
     let mut cursor = None;
     let n = stroem_server::retry_wake::tick(&cold.state, &mut cursor).await?;
@@ -4221,7 +4147,7 @@ async fn a_transient_pin_error_leaves_the_row_due_and_the_tick_goes_on() -> Resu
 /// (1 vs 3 rows).
 #[tokio::test]
 async fn beats_per_deferred_row_resolved() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let mut beats = Vec::new();
     for (task, rows) in [("one-deferred", 1), ("three-deferred", 3)] {
         let job_id = execute_etl(&fx.router, task).await?;
@@ -4299,7 +4225,7 @@ async fn deferred_pass_beats(
 /// its work (1 vs 3 rows with the same work).
 #[tokio::test]
 async fn deferred_resolution_beats_scale_with_the_rows() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let release = fx.commits.etl_release.clone();
     let memo = [("etl", "release/2.3", release.as_str())];
     let one = deferred_pass_beats(&fx, "one-deferred", &memo).await?;
@@ -4363,7 +4289,7 @@ async fn held_lease_pass_beats(fx: &PinnedFixture, task_name: &str, rows: usize)
 /// so each row is skipped before any pin load or memo write (1 vs 3 rows).
 #[tokio::test]
 async fn deferred_resolution_beats_per_row_whose_lease_is_held() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let one = held_lease_pass_beats(&fx, "one-deferred", 1).await?;
     let three = held_lease_pass_beats(&fx, "three-deferred", 3).await?;
     // Per row (1): the row only (`deferred.rs` row).
@@ -4376,7 +4302,7 @@ async fn deferred_resolution_beats_per_row_whose_lease_is_held() -> Result<()> {
 /// memo entry it writes back (1 vs 3 pins).
 #[tokio::test]
 async fn deferred_resolution_beats_scale_with_the_pins() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let c = &fx.commits;
     let release = [("etl", "release/2.3", c.etl_release.as_str())];
     let three_pins = [
@@ -4396,7 +4322,7 @@ async fn deferred_resolution_beats_scale_with_the_pins() -> Result<()> {
 /// the compensation does not fail it, and its step is not retried.
 #[tokio::test]
 async fn a_child_cancelled_during_initialisation_that_then_errors_stays_cancelled() -> Result<()> {
-    let app = app_with(true).await?;
+    let app = app().await?;
     // The cancel lands as the child commits (its row turns `cancelled` in
     // the creation transaction); its initialisation then errors at its first
     // approval suspension. The sequence counts the errors (it survives the
@@ -4471,7 +4397,7 @@ async fn child_of(pool: &PgPool, job_id: Uuid, name: &str) -> Result<Uuid> {
 /// tick dispatches it.
 #[tokio::test]
 async fn phase_4_5_propagation_never_dispatches_a_retry() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let parent = execute_etl(&fx.router, "pinned-and-retry").await?;
     let stalled = child_of(&fx.pool, parent, "a").await?;
     let first_b = child_of(&fx.pool, parent, "b").await?;
@@ -4508,7 +4434,7 @@ async fn phase_4_5_propagation_never_dispatches_a_retry() -> Result<()> {
 /// `ready`; the tick dispatches it.
 #[tokio::test]
 async fn phase_4_6_never_dispatches_a_retry() -> Result<()> {
-    let fx = tr_fixture(true).await?;
+    let fx = tr_fixture().await?;
     let parent = execute_etl(&fx.router, "retry-beside-deferred").await?;
     let first_run = child_of(&fx.pool, parent, "run").await?;
     fail_child_on(&fx.pool, &fx.state, first_run, "a").await?;

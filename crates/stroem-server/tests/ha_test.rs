@@ -97,7 +97,6 @@ fn empty_config(url: &str, log_dir: &std::path::Path) -> ServerConfig {
         default_job_timeout: None,
         workspace_reload: Default::default(),
         leader: Default::default(),
-        task_step_retry: false,
         pin_store: None,
     }
 }

@@ -316,8 +316,6 @@ pub struct PinnedFixtureOpts {
     pub claim_load_budget_secs: Option<u64>,
     /// A local input-file blob archive under the fixture's TempDir.
     pub input_blob: bool,
-    /// The server's `task_step_retry` switch (every replica).
-    pub task_step_retry: bool,
 }
 
 // ─── Repos ─────────────────────────────────────────────────────────────────
@@ -606,7 +604,6 @@ pub async fn pinned_workspace_fixture(opts: PinnedFixtureOpts) -> Result<PinnedF
         default_job_timeout: None,
         workspace_reload: Default::default(),
         leader: Default::default(),
-        task_step_retry: opts.task_step_retry,
         // The store itself is injected below with `with_pin_store`; the
         // section only carries the claim budget.
         pin_store: opts.claim_load_budget_secs.map(|secs| PinStoreSection {
@@ -726,18 +723,12 @@ impl PinnedFixture {
     }
 
     pub async fn second_replica(&self) -> Result<Replica> {
-        self.second_replica_with(self.config.task_step_retry).await
-    }
-
-    /// [`Self::second_replica`] with its own `task_step_retry` switch.
-    pub async fn second_replica_with(&self, task_step_retry: bool) -> Result<Replica> {
         let n = self.replicas.fetch_add(1, Ordering::SeqCst) + 1;
         let dir = self.root.path().join(format!("replica-{n}"));
         let log_dir = dir.join("logs");
         std::fs::create_dir_all(&log_dir)?;
         let mut config = self.config.clone();
         config.log_storage.local_dir = log_dir.to_string_lossy().to_string();
-        config.task_step_retry = task_step_retry;
         let mgr = build_manager(&dir, self.keep_recent, &self.etl.url, &self.billing.url).await?;
         let state_storage = self
             .state_storage

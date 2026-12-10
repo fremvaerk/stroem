@@ -999,20 +999,17 @@ pub(crate) fn build_step(
     let required_ability = compute_required_ability(action);
     let required_tags = compute_required_tags(action);
     let runner = derive_runner(action);
-    // A `type: task` row is eligible for retry (task step retry spec § 4.3,
-    // § 4.10) only when it is created with the switch on: it then keeps its
-    // input template and a budget clamped to the validated range (D9). With
-    // the switch off it carries neither, and never retries (Phase A).
-    let is_task = action.action_type == "task";
-    let (retry, input_template) = if is_task && defaults.task_step_retry {
+    // A `type: task` row keeps its input template, which makes it eligible
+    // for retry (task step retry spec § 4.3, § 4.10), and a budget clamped to
+    // the validated range (D9). A row an older release created has no
+    // template and never retries.
+    let (retry, input_template) = if action.action_type == "task" {
         (
             clamp_task_retry(retry_cols(
                 resolve_step_retry_config(flow_step, action).as_ref(),
             )),
             Some(input.clone().unwrap_or_else(|| serde_json::json!({}))),
         )
-    } else if is_task {
-        (retry_cols(None), None)
     } else {
         (
             retry_cols(resolve_step_retry_config(flow_step, action).as_ref()),
@@ -1346,13 +1343,10 @@ fn deferred_row(
         task_ref: None,
         task_revision: None,
         ref_template: Some(template.to_string()),
-        // Every deferred row keeps its template while the switch is on: its
-        // action type is known only at the resolve, which never writes this
-        // column (task step retry spec § 4.3).
-        input_template: ctx
-            .defaults
-            .task_step_retry
-            .then(|| serde_json::to_value(&flow_step.input).unwrap_or_default()),
+        // Every deferred row keeps its template: its action type is known
+        // only at the resolve, which never writes this column (task step
+        // retry spec § 4.3).
+        input_template: Some(serde_json::to_value(&flow_step.input).unwrap_or_default()),
     })
 }
 
@@ -1963,10 +1957,6 @@ mod tests {
     use std::collections::HashMap;
 
     fn step_row(action_yaml: &str, step_yaml: &str) -> NewJobStep {
-        step_row_with(action_yaml, step_yaml, false)
-    }
-
-    fn step_row_with(action_yaml: &str, step_yaml: &str, task_step_retry: bool) -> NewJobStep {
         let action: ActionDef = serde_yaml::from_str(action_yaml).unwrap();
         let flow_step: FlowStep = serde_yaml::from_str(step_yaml).unwrap();
         build_step(
@@ -1977,10 +1967,7 @@ mod tests {
             &action,
             Some(serde_json::to_value(&flow_step.input).unwrap()),
             StepStatus::Ready,
-            JobDefaults {
-                task_step_retry,
-                ..JobDefaults::default()
-            },
+            JobDefaults::default(),
             None,
             None,
             None,
@@ -1988,17 +1975,16 @@ mod tests {
         )
     }
 
-    /// Task step retry spec § 4.3, § 4.10, D9 (T32): with the switch on, a
-    /// `type: task` row gets its input template and a budget clamped to the
-    /// validated range (at most 10 executions, `delay` at most 1 h); a worker
-    /// row is unchanged and gets no template.
+    /// Task step retry spec § 4.3, § 4.10, D9 (T32): a `type: task` row gets
+    /// its input template and a budget clamped to the validated range (at
+    /// most 10 executions, `delay` at most 1 h); a worker row is unchanged and
+    /// gets no template.
     #[test]
-    fn build_step_writes_template_and_clamped_budget_for_a_task_action_with_the_switch_on() {
-        let row = step_row_with(
+    fn build_step_writes_template_and_clamped_budget_for_a_task_action() {
+        let row = step_row(
             "{ type: task, task: child }",
             "{ action: a, input: { x: '{{ input.y }}' }, \
                retry: { max_attempts: 2, delay: 5s, backoff: exponential, jitter: true } }",
-            true,
         );
         assert_eq!(row.input_template, Some(json!({"x": "{{ input.y }}"})));
         assert_eq!(row.max_retries, Some(1));
@@ -2007,50 +1993,26 @@ mod tests {
         assert!(row.retry_jitter);
 
         // Action-level `retry:` is not range-checked: clamp it (D9).
-        let row = step_row_with(
+        let row = step_row(
             "{ type: task, task: child, retry: { max_attempts: 50, delay: 2h } }",
             "{ action: a }",
-            true,
         );
         assert_eq!(row.max_retries, Some(9), "at most 10 executions");
         assert_eq!(row.retry_backoff_secs, Some(3600), "delay at most 1 h");
         assert!(row.input_template.is_some(), "eligible without input too");
 
         // No `retry:` → eligible, but no budget.
-        let row = step_row_with("{ type: task, task: child }", "{ action: a }", true);
+        let row = step_row("{ type: task, task: child }", "{ action: a }");
         assert!(row.input_template.is_some());
         assert_eq!(row.max_retries, None);
 
         // A worker row: no template, budget unclamped as today.
-        let row = step_row_with(
+        let row = step_row(
             "{ type: script, script: 'true', retry: { max_attempts: 50 } }",
             "{ action: a }",
-            true,
         );
         assert_eq!(row.input_template, None);
         assert_eq!(row.max_retries, Some(49));
-    }
-
-    /// `retry:` has no effect on a `type: task` step, so its row carries no
-    /// retry budget, from the step or from the action.
-    #[test]
-    fn build_step_writes_no_retry_budget_for_a_task_action() {
-        let row = step_row(
-            "{ type: task, task: child, retry: { max_attempts: 3 } }",
-            "{ action: a, retry: { max_attempts: 2, delay: 5s, backoff: exponential, jitter: true } }",
-        );
-        assert_eq!(row.max_retries, None);
-        assert_eq!(row.retry_backoff_secs, None);
-        assert_eq!(row.retry_strategy, None);
-        assert!(!row.retry_jitter);
-        assert_eq!(row.input_template, None, "switch off: not eligible");
-
-        let row = step_row(
-            "{ type: script, script: 'true' }",
-            "{ action: a, retry: { max_attempts: 2, delay: 5s } }",
-        );
-        assert_eq!(row.max_retries, Some(1), "other types keep it");
-        assert_eq!(row.retry_backoff_secs, Some(5));
     }
 
     /// An action-level `retry:` is not range-checked by validation, so
@@ -2974,20 +2936,17 @@ mod tests {
         assert!(row.max_retries.is_none() && row.retry_strategy.is_none());
         assert!(!row.retry_jitter);
 
-        assert!(row.input_template.is_none(), "switch off: no template");
+        assert_eq!(
+            row.input_template,
+            Some(json!({})),
+            "no input: an empty template"
+        );
 
-        // Task step retry spec § 4.3: with the switch on, every deferred row
-        // keeps its input template (its action type is known only at the
-        // resolve, and only task dispatch reads the column).
-        let on = StepRowCtx {
-            defaults: JobDefaults {
-                task_step_retry: true,
-                ..ctx.defaults
-            },
-            ..ctx
-        };
+        // Task step retry spec § 4.3: every deferred row keeps its input
+        // template (its action type is known only at the resolve, and only
+        // task dispatch reads the column).
         let row = deferred_row(
-            &on,
+            &ctx,
             "s",
             &step("action: B.deploy\nref: \"{{ input.b }}\"\ninput: { x: '{{ input.c }}' }"),
             StepStatus::Ready,

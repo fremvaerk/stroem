@@ -153,8 +153,9 @@ async fn t18d_insert_progress_is_reported_per_statement() -> Result<()> {
 
 // ─── helpers for `type: task` rows and their children ─────────────────
 
-/// A `type: task` row. `eligible` writes an `input_template` (the switch
-/// was on at creation); `max_retries` is the budget column.
+/// A `type: task` row. `eligible` writes an `input_template` (this release
+/// created the row; an older release writes none); `max_retries` is the
+/// budget column.
 fn task_step(job_id: Uuid, name: &str, eligible: bool, max_retries: Option<i32>) -> NewJobStep {
     NewJobStep {
         job_id,

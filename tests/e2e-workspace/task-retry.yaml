@@ -1,7 +1,6 @@
 # Task step retry (spec 2026-12-09-task-step-retry-design.md): `retry:` on a
 # `type: task` step. The child fails on its first run (no marker file yet)
 # and passes on the second, so the step retries once with a new child job.
-# tests/e2e.sh turns the server switch `task_step_retry` on.
 actions:
   flaky:
     type: script

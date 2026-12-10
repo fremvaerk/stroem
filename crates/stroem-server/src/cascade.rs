@@ -1760,8 +1760,8 @@ mod tests {
     }
 
     /// Task step retry spec § 4.3, § 4.10: an instance copies the
-    /// placeholder's input template and budget, whatever the switch is when
-    /// the loop expands.
+    /// placeholder's input template and budget, whatever release expands the
+    /// loop.
     #[test]
     fn expand_instances_copy_the_input_template_and_budget() {
         let t = task(vec![("p", fs(&[]))]);

@@ -805,12 +805,11 @@ async fn fire_single_hook(
         action,
         Some(rendered_input),
         StepStatus::Ready,
-        // A hook's input is already rendered: it is never a retry template
-        // (task step retry spec § 2, non-goals).
-        crate::config::JobDefaults {
-            task_step_retry: false,
-            ..defaults
-        },
+        // A hook's input is already rendered, and it is never a retry
+        // template (task step retry spec § 2, non-goals): a `type: task` hook
+        // action returned above, so this row is not a task row and
+        // `build_step` writes no template.
+        defaults,
         None,
         None,
         None,

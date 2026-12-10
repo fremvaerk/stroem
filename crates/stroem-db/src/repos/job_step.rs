@@ -92,10 +92,11 @@ pub struct JobStepRow {
     /// The `ref:` template of a flow step created deferred (spec
     /// 2026-10-15 § 5.1). Kept after resolution, for display.
     pub ref_template: Option<String>,
-    /// The step's input at row creation (migration 056), written only while
-    /// the server switch `task_step_retry` is on. A `type: task` row with a
-    /// template is eligible for retry; dispatch renders
-    /// `COALESCE(input_template, input)` (spec 2026-12-09 § 4.3).
+    /// The step's input at row creation (migration 056), written for every
+    /// `type: task` row and every deferred row. A `type: task` row with a
+    /// template is eligible for retry (a row an older release created has
+    /// none); dispatch renders `COALESCE(input_template, input)` (spec
+    /// 2026-12-09 § 4.3).
     pub input_template: Option<JsonValue>,
 }
 
@@ -1498,8 +1499,9 @@ impl JobStepRepo {
     /// step becomes claimable now. `status`, `input`, `input_template`,
     /// `timeout_secs`, `when` and the loop columns are not touched. A row
     /// that resolves to a `type: task` action gets the retry columns only if
-    /// it has an `input_template`: the switch at the row's creation decides,
-    /// not the switch at its resolve (spec 2026-12-09 § 4.10).
+    /// it has an `input_template`: the row's creation decides, not its
+    /// resolve (a deferred row an older release created has no template;
+    /// spec 2026-12-09 § 4.10).
     pub async fn resolve_deferred_tx(
         pool: &PgPool,
         job_id: Uuid,

@@ -1213,7 +1213,6 @@ mod tests {
             default_job_timeout: None,
             workspace_reload: Default::default(),
             leader: Default::default(),
-            task_step_retry: false,
             pin_store: None,
         };
         let log_storage = LogStorage::new(&config.log_storage.local_dir);

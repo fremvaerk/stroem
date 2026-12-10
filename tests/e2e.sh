@@ -123,9 +123,8 @@ services:
       STROEM__WORKSPACES__REFS__TYPE: git
       STROEM__WORKSPACES__REFS__URL: file:///git/refs-ws.git
       STROEM__WORKSPACES__REFS__REF: main
-      # Task step retry (section 23): the switch on, and a short sweep so
-      # the retry loop wakes the waiting step within seconds.
-      STROEM__TASK_STEP_RETRY: "true"
+      # Task step retry (section 23): a short sweep so the retry loop wakes
+      # the waiting step within seconds.
       STROEM__RECOVERY__SWEEP_INTERVAL_SECS: "5"
 YAML
 COMPOSE="$COMPOSE -f $REFS_OVERRIDE"
