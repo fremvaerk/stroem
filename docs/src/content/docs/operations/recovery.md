@@ -36,9 +36,9 @@ The loop has its own row, `retry_wake`, in [`/healthz/detail`](/operations/high-
 
 ### Upgrade
 
-**Behaviour change.** Before this release, `retry:` on a `type: task` step or on a `type: task` action had no effect, and validation gave a warning. After the upgrade, such a step runs its child task again when the child job fails or the step times out. Before you upgrade, make sure that each such child task can run more than once, or remove its `retry:`.
+**Behaviour change.** Before v0.18.7, `retry:` on a `type: task` step or on a `type: task` action had no effect. Validation gave a warning only for `retry:` on the step; `retry:` on a `type: task` action gave no warning, so examine your `type: task` actions too. After the upgrade, such a step runs its child task again when the child job fails or the step times out. Before you upgrade, make sure that each such child task can run more than once, or remove its `retry:`.
 
-**Legacy steps.** A release older than the one that stopped retrying `type: task` steps could reset a timed-out `type: task` step (or a `for_each` step) for a retry while its child job still ran. No such step may be live when you upgrade. This query lists them; it must return no row (if it does, let those jobs finish or cancel them). It works on the old schema:
+**Legacy steps.** v0.18.6 and every older release could reset a timed-out `type: task` step (or a `for_each` step) for a retry while its child job still ran. No such step may be live when you upgrade. This query lists them; it must return no row (if it does, let those jobs finish or cancel them). It works on the old schema:
 
 ```sql
 SELECT s.job_id, s.step_name FROM job_step s JOIN job j USING (job_id)
@@ -50,9 +50,7 @@ WHERE s.retry_attempt > 0
 
 When you run it after the upgrade, add `AND s.input_template IS NULL`: a step of the new release that waits for its retry matches the query without that condition, and it is not a legacy step.
 
-1. Run the query:
-   - If your servers run a release that never retries a `type: task` step, run it **before** the upgrade. Such a release creates no new legacy step.
-   - If your servers run an older release, upgrade to a release that never retries a `type: task` step first (recommended), then run it. Otherwise, run it **after** the last old replica has stopped, with the condition above: until then, an old replica can still create a legacy step, and it can apply the result of an earlier child job of such a step to the attempt that a new replica started.
+1. Run the query **after** the last old replica has stopped, with the condition above. v0.18.7 is the first release that creates no legacy step, so every release you can upgrade from can still create one. Until the last old replica stops, an old replica can create a legacy step, and it can apply the result of an earlier child job of such a step to the attempt that a new replica started. A run of the query before the upgrade is a useful first look, but it does not replace the run after it. With the `Recreate` strategy (see **During a rolling upgrade** below), every old replica stops before the first new one starts.
 2. Upgrade every server replica. Workers need no change. After the upgrade, the leader logs a warning, `legacy task step row`, for each legacy step at its first retry loop pass (steps of this release that wait for a retry match the query too, but they are not logged). If a step is in the warning, let its job finish or cancel the job. The new release guarantees only this: the result of a child job that an older release started never changes a `type: task` step in the warning. The retry loop starts no retry before this check has run. The check runs once per server process: a legacy step that an older replica creates after it is not logged, so run the query after the last old replica has stopped.
 
 **During a rolling upgrade.** Until the last old replica stops, old and new replicas run side by side (the Helm chart's default `RollingUpdate` does this). If a `type: task` step fails and retries in that period, an old replica:
