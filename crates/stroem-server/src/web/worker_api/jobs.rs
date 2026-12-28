@@ -15,7 +15,8 @@ use serde_json::json;
 use std::sync::Arc;
 use stroem_common::secret::{into_exposed, Secret};
 use stroem_db::{
-    ClaimIdentity, JobRepo, JobRow, JobStepRepo, JobStepRow, ReleaseOutcome, WorkerRepo,
+    ClaimIdentity, FailOutcome, JobRepo, JobRow, JobStepRepo, JobStepRow, ReleaseOutcome,
+    WorkerRepo,
 };
 use uuid::Uuid;
 
@@ -96,6 +97,10 @@ pub struct ClaimResponse {
     /// job, avoiding workspace-update races. Absent when there is no work.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// Attempt of this step (0 = first run). The worker puts it in the pod
+    /// name and echoes it in its start and complete reports.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_attempt: Option<i32>,
 
     // ── Agent step fields ──────────────────────────────────────────
     /// Provider name for agent steps (worker looks up full config locally).
@@ -200,6 +205,7 @@ impl ClaimResponse {
             runner: None,
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -219,6 +225,9 @@ impl ClaimResponse {
 #[derive(Debug, Deserialize)]
 pub struct StartStepRequest {
     pub worker_id: String,
+    /// The claim's `retry_attempt`; absent from an older worker (not fenced).
+    #[serde(default)]
+    pub retry_attempt: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -226,6 +235,9 @@ pub struct CompleteStepRequest {
     pub output: Option<Secret<serde_json::Value>>,
     pub exit_code: Option<i32>,
     pub error: Option<String>,
+    /// The claim's `retry_attempt`; absent from an older worker (not fenced).
+    #[serde(default)]
+    pub retry_attempt: Option<i32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1602,6 +1614,7 @@ pub async fn claim_job(
             .action_revision
             .clone()
             .or_else(|| job.revision.clone()),
+        retry_attempt: Some(step.retry_attempt),
         agent_provider_name,
         agent_prompt: agent_prompt.map(Secret::new),
         agent_system_prompt: agent_system_prompt.map(Secret::new),
@@ -1628,9 +1641,22 @@ pub async fn start_step(
     let worker_id = Uuid::parse_str(&req.worker_id)
         .map_err(|_| AppError::BadRequest("Invalid worker ID".into()))?;
 
-    JobStepRepo::mark_running(&state.pool, job_id, &step_name, worker_id)
-        .await
-        .context("mark step running")?;
+    let current = JobStepRepo::mark_running_attempt(
+        &state.pool,
+        job_id,
+        &step_name,
+        worker_id,
+        req.retry_attempt,
+    )
+    .await
+    .context("mark step running")?;
+    if !current && req.retry_attempt.is_some() {
+        // A worker that was cut off while the step was retried. It must not
+        // run: its pod would write beside the current attempt's.
+        return Err(AppError::Conflict(format!(
+            "Step '{step_name}' is no longer at this worker's attempt"
+        )));
+    }
 
     // Also transition the job itself to running (idempotent — no-op if already running)
     if let Err(e) = JobRepo::mark_running_if_pending(&state.pool, job_id, worker_id).await {
@@ -1638,6 +1664,18 @@ pub async fn start_step(
     }
 
     Ok(Json(json!({"status": "ok"})))
+}
+
+/// Answer to a result of an attempt that is no longer the step's current one:
+/// nothing was written, and the worker has nothing to do about it.
+fn stale_report(job_id: Uuid, step_name: &str, attempt: Option<i32>) -> Json<serde_json::Value> {
+    tracing::warn!(
+        %job_id,
+        step_name,
+        ?attempt,
+        "Ignored the result of a superseded step attempt"
+    );
+    Json(json!({"status": "stale"}))
 }
 
 /// POST /worker/jobs/:id/steps/:step/complete - Mark step as completed
@@ -1657,22 +1695,29 @@ pub async fn complete_step(
         // Failure and retry decision in one transaction: a retried step is
         // `ready` again and needs no orchestration. `step_failed` orchestrates
         // itself when the outcome is `Failed`.
-        state
+        let outcome = state
             .settlement()
-            .step_failed(job_id, &step_name, &error_msg, &[], None)
+            .worker_step_failed(job_id, &step_name, &error_msg, req.retry_attempt)
             .await
             .context("mark step failed")?;
+        if outcome == FailOutcome::NotApplied {
+            return Ok(stale_report(job_id, &step_name, req.retry_attempt));
+        }
         return Ok(Json(json!({"status": "ok"})));
     }
 
-    JobStepRepo::mark_completed(
+    let current = JobStepRepo::mark_completed_attempt(
         &state.pool,
         job_id,
         &step_name,
         req.output.map(into_exposed),
+        req.retry_attempt,
     )
     .await
     .context("mark step completed")?;
+    if !current && req.retry_attempt.is_some() {
+        return Ok(stale_report(job_id, &step_name, req.retry_attempt));
+    }
 
     // Orchestrate: promote steps, skip unreachable, propagate to parent, fire hooks
     state
@@ -2082,6 +2127,7 @@ mod tests {
             runner: Some("local".to_string()),
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: Some(Secret::new(format!("use {SENTINEL}"))),
             agent_system_prompt: Some(Secret::new(format!("key={SENTINEL}"))),
@@ -2171,6 +2217,7 @@ mod tests {
             runner: Some("local".to_string()),
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -2332,6 +2379,7 @@ mod tests {
             runner: None,
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -2365,6 +2413,7 @@ mod tests {
             runner: Some("local".to_string()),
             timeout_secs: None,
             revision: Some("abc123".to_string()),
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -2398,6 +2447,7 @@ mod tests {
             runner: None,
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -2434,6 +2484,7 @@ mod tests {
             runner: None,
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -2483,6 +2534,7 @@ mod tests {
             runner: Some("local".to_string()),
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,

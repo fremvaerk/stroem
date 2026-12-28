@@ -95,6 +95,7 @@ A step is claimed only when BOTH:
   "action_type": "script",
   "action_image": null,
   "runner": "local",
+  "retry_attempt": 0,
   "action_spec": {
     "script": "echo Hello World",
     "env": {}
@@ -102,6 +103,8 @@ A step is claimed only when BOTH:
   "input": { "name": "World" }
 }
 ```
+
+`retry_attempt` is 0 for the first execution of the step and grows by one with each step retry. Send it back in the start and complete reports.
 
 A runner step of a job with [file inputs](/guides/file-inputs/) also carries `input_files`: every file of the job, one entry for each distinct file ID (every runner step of the job gets every file of the job; agent steps get none). The server has already rendered the paths, so the worker must place each file at exactly `{root}/{file_id}/{safe_name}`, where `root` is `/inputs` for `docker` and `pod` steps and the request's `inputs_dir` for `local` steps:
 
@@ -137,9 +140,12 @@ Marks a step as actively running.
 
 ```json
 {
-  "worker_id": "w1w2w3w4-..."
+  "worker_id": "w1w2w3w4-...",
+  "retry_attempt": 0
 }
 ```
+
+`retry_attempt` is optional: the value from the claim response. With it, the server answers `409` when the step no longer runs that attempt (the worker was cut off and the step was retried or failed in the meantime). The worker must then not run the step.
 
 ## Report Step Complete
 
@@ -168,6 +174,8 @@ Reports step completion or failure. Triggers the orchestrator to promote depende
   "error": "Command exited with code 1"
 }
 ```
+
+Both bodies can carry `retry_attempt`, the value from the claim response. With it, a report of an attempt that no longer runs changes nothing, and the server answers `200` with `{"status": "stale"}` instead of `{"status": "ok"}`.
 
 When a step completes, the orchestrator checks downstream dependencies. When a step fails, dependent steps are skipped `unreachable` unless the failed step itself has `continue_on_failure: true` — the flag is read from the dependency, not from the dependents.
 

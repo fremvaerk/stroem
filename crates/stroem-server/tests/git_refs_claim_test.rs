@@ -849,6 +849,62 @@ async fn dotted_local_action_in_a_pinned_job_claims_by_full_key() -> anyhow::Res
     Ok(())
 }
 
+/// A worker cut off while its step was retried: its late start and results
+/// must not touch the attempt that runs now.
+#[tokio::test]
+async fn late_reports_of_a_superseded_attempt_change_nothing() -> anyhow::Result<()> {
+    let fx = claim_fixture().await?;
+    let job_id = claim_execute(&fx.router, "etl", "plain").await;
+    sqlx::query("UPDATE job_step SET max_retries = 1, retry_backoff_secs = 0 WHERE job_id = $1")
+        .bind(job_id)
+        .execute(&fx.pool)
+        .await?;
+    let stale = register_worker(&fx.router, &["script"]).await;
+    let (_, body) = claim_status(&fx.router, &stale).await;
+    assert_eq!(body["step_name"], "only");
+    assert_eq!(body["retry_attempt"], 0);
+
+    fx.state
+        .settlement()
+        .step_failed(job_id, "only", "Worker heartbeat timeout", &[], None)
+        .await?;
+    claim_clear_retry_at(&fx.pool, job_id).await;
+    let current = register_worker(&fx.router, &["script"]).await;
+    let (_, body) = claim_status(&fx.router, &current).await;
+    assert_eq!(body["step_name"], "only");
+    assert_eq!(body["retry_attempt"], 1);
+
+    let report = |what: &'static str, body: Value| {
+        let uri = format!("/worker/jobs/{job_id}/steps/only/{what}");
+        let router = fx.router.clone();
+        async move { worker_req(&router, "POST", &uri, Some(body)).await }
+    };
+    let (status, _) = report("start", json!({"worker_id": stale, "retry_attempt": 0})).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    for late in [
+        json!({"exit_code": 0, "output": {"late": true}, "retry_attempt": 0}),
+        json!({"exit_code": -1, "error": "Failed to get pod status", "retry_attempt": 0}),
+    ] {
+        let (status, body) = report("complete", late).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(body["status"], "stale");
+        let row = JobStepRepo::get_step(&fx.pool, job_id, "only")
+            .await?
+            .unwrap();
+        assert_eq!((row.status.as_str(), row.retry_attempt), ("running", 1));
+        assert_eq!(row.worker_id.unwrap().to_string(), current);
+        assert_eq!(row.output, None);
+    }
+
+    let (status, _) = report("start", json!({"worker_id": current, "retry_attempt": 1})).await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, body) = report("complete", json!({"exit_code": 0, "retry_attempt": 1})).await;
+    assert_eq!(body["status"], "ok");
+    let job = JobRepo::get(&fx.pool, job_id).await?.unwrap();
+    assert_eq!(job.status, "completed");
+    Ok(())
+}
+
 /// Fix round 1, finding 2: a claim-decided failure (recovery phases 1 and 2,
 /// `fail_claimed_step`) never overwrites a step the worker FINISHED after
 /// the claim was observed — a completed row keeps the very same

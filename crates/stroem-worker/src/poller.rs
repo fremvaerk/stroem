@@ -326,7 +326,7 @@ pub(crate) async fn execute_claimed_step(
     if step.action_type == "agent" {
         // Report step start so the job transitions from pending to running
         if let Err(e) = client
-            .report_step_start(step.job_id, &step.step_name, worker_id)
+            .report_step_start(step.job_id, &step.step_name, worker_id, step.retry_attempt)
             .await
         {
             tracing::error!("Failed to report agent step start: {:#}", e);
@@ -346,7 +346,14 @@ pub(crate) async fn execute_claimed_step(
         match result {
             crate::agent_executor::AgentResult::Completed { output } => {
                 if let Err(e) = client
-                    .report_step_complete(step.job_id, &step.step_name, 0, Some(output), None)
+                    .report_step_complete(
+                        step.job_id,
+                        &step.step_name,
+                        step.retry_attempt,
+                        0,
+                        Some(output),
+                        None,
+                    )
                     .await
                 {
                     tracing::error!("Failed to report agent step complete: {:#}", e);
@@ -360,7 +367,14 @@ pub(crate) async fn execute_claimed_step(
             crate::agent_executor::AgentResult::Failed { error } => {
                 push_error_log(&client, step.job_id, &step.step_name, &error).await;
                 if let Err(e) = client
-                    .report_step_complete(step.job_id, &step.step_name, 1, None, Some(error))
+                    .report_step_complete(
+                        step.job_id,
+                        &step.step_name,
+                        step.retry_attempt,
+                        1,
+                        None,
+                        Some(error),
+                    )
                     .await
                 {
                     tracing::error!("Failed to report agent step failure: {:#}", e);
@@ -387,7 +401,14 @@ pub(crate) async fn execute_claimed_step(
             tracing::error!("Failed to download workspace '{}': {:#}", step.workspace, e);
             push_error_log(&client, step.job_id, &step.step_name, &err_msg).await;
             let _ = client
-                .report_step_complete(step.job_id, &step.step_name, -1, None, Some(err_msg))
+                .report_step_complete(
+                    step.job_id,
+                    &step.step_name,
+                    step.retry_attempt,
+                    -1,
+                    None,
+                    Some(err_msg),
+                )
                 .await;
             return;
         }
@@ -412,7 +433,14 @@ pub(crate) async fn execute_claimed_step(
                 tracing::error!(job_id = %step.job_id, step = %step.step_name, "{}", err_msg);
                 push_error_log(&client, step.job_id, &step.step_name, &err_msg).await;
                 let _ = client
-                    .report_step_complete(step.job_id, &step.step_name, -1, None, Some(err_msg))
+                    .report_step_complete(
+                        step.job_id,
+                        &step.step_name,
+                        step.retry_attempt,
+                        -1,
+                        None,
+                        Some(err_msg),
+                    )
                     .await;
                 return;
             }
@@ -423,14 +451,21 @@ pub(crate) async fn execute_claimed_step(
 
     // Report step start
     if let Err(e) = client
-        .report_step_start(step.job_id, &step.step_name, worker_id)
+        .report_step_start(step.job_id, &step.step_name, worker_id, step.retry_attempt)
         .await
     {
         let err_msg = format!("Failed to report step start: {:#}", e);
         tracing::error!("{}", err_msg);
         push_error_log(&client, step.job_id, &step.step_name, &err_msg).await;
         let _ = client
-            .report_step_complete(step.job_id, &step.step_name, -1, None, Some(err_msg))
+            .report_step_complete(
+                step.job_id,
+                &step.step_name,
+                step.retry_attempt,
+                -1,
+                None,
+                Some(err_msg),
+            )
             .await;
         return;
     }
@@ -894,6 +929,7 @@ pub(crate) async fn execute_claimed_step(
                 .report_step_complete(
                     step.job_id,
                     &step.step_name,
+                    step.retry_attempt,
                     exit_code,
                     run_result.output,
                     error,
@@ -914,7 +950,14 @@ pub(crate) async fn execute_claimed_step(
             tracing::error!("Step execution failed: {}", err_msg);
             push_error_log(&client, step.job_id, &step.step_name, &err_msg).await;
             if let Err(e) = client
-                .report_step_complete(step.job_id, &step.step_name, -1, None, Some(err_msg))
+                .report_step_complete(
+                    step.job_id,
+                    &step.step_name,
+                    step.retry_attempt,
+                    -1,
+                    None,
+                    Some(err_msg),
+                )
                 .await
             {
                 tracing::error!("Failed to report step error: {:#}", e);
@@ -1643,6 +1686,7 @@ mod tests {
                 runner: Some("local".to_string()),
                 timeout_secs: None,
                 revision: None,
+                retry_attempt: None,
                 agent_provider_name: None,
                 agent_prompt: None,
                 agent_system_prompt: None,
@@ -1656,6 +1700,66 @@ mod tests {
                 global_state_has_json: None,
                 input_files: Vec::new(),
                 inputs_dir: None,
+            }
+        }
+
+        /// The claim's attempt comes back in the start and complete reports; an
+        /// older server sends none and gets none.
+        #[tokio::test]
+        async fn test_attempt_is_claimed_and_echoed() {
+            for attempt in [None, Some(2)] {
+                let mock_server = MockServer::start().await;
+                let mut claim = serde_json::json!({
+                    "workspace": "default", "job_id": Uuid::new_v4(), "step_name": "s",
+                    "action_name": "a", "action_type": "script", "runner": "local",
+                    "action_spec": {"script": "true"}
+                });
+                if let Some(n) = attempt {
+                    claim["retry_attempt"] = n.into();
+                }
+                Mock::given(path("/worker/jobs/claim"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(claim))
+                    .mount(&mock_server)
+                    .await;
+                Mock::given(path("/worker/workspace/default.tar.gz"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_bytes(create_test_tarball())
+                            .insert_header("X-Revision", "test-rev-1"),
+                    )
+                    .mount(&mock_server)
+                    .await;
+                mount_common_mocks(&mock_server).await;
+
+                let client = Arc::new(ServerClient::new(&mock_server.uri(), "t", None, None));
+                let step = client
+                    .claim_step(Uuid::new_v4(), &["script".to_string()], &[], false)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(step.retry_attempt, attempt);
+                let cache = tempfile::tempdir().unwrap();
+                execute_claimed_step(
+                    client,
+                    Arc::new(StepExecutor::new()),
+                    Arc::new(WorkspaceCache::new(cache.path().to_str().unwrap(), None)),
+                    step,
+                    Uuid::new_v4(),
+                    #[cfg(feature = "agent")]
+                    None,
+                )
+                .await;
+
+                for report in ["/start", "/complete"] {
+                    let requests = mock_server.received_requests().await.unwrap();
+                    let request = requests
+                        .iter()
+                        .find(|r| r.url.path().ends_with(report))
+                        .unwrap_or_else(|| panic!("no {report} report"));
+                    let body: serde_json::Value = request.body_json().unwrap();
+                    let sent = body.get("retry_attempt").and_then(|v| v.as_i64());
+                    assert_eq!(sent, attempt.map(i64::from), "{report}: {body}");
+                }
             }
         }
 

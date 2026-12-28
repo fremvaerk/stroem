@@ -875,6 +875,53 @@ fn seed_history_entry() -> serde_json::Value {
     serde_json::json!({"attempt": -1, "error": "seed"})
 }
 
+/// A worker's report counts only for the attempt that runs now: not for an
+/// earlier one, and not once recovery failed the step for good.
+#[tokio::test]
+async fn test_worker_reports_apply_only_to_the_running_attempt() -> Result<()> {
+    let pool = setup_db().await?;
+    let job_id = make_job(&pool, "t").await?;
+    make_running_step_with_retry(&pool, job_id, "s", Some(1)).await?;
+    let step = || async { anyhow::Ok(JobStepRepo::get_step(&pool, job_id, "s").await?.unwrap()) };
+    let worker = step().await?.worker_id.unwrap();
+
+    let out = JobStepRepo::fail_or_retry_attempt(&pool, job_id, "s", "a", Some(0), |_| 0).await?;
+    assert!(matches!(
+        out,
+        FailOutcome::RetryScheduled { attempt: 1, .. }
+    ));
+
+    // `ready` at attempt 1, then `running` at attempt 1: attempt 0 is late.
+    for claimed in [false, true] {
+        if claimed {
+            JobStepRepo::mark_running(&pool, job_id, "s", worker).await?;
+        }
+        let before = step().await?;
+        assert!(!JobStepRepo::mark_running_attempt(&pool, job_id, "s", worker, Some(0)).await?);
+        assert!(!JobStepRepo::mark_completed_attempt(&pool, job_id, "s", None, Some(0)).await?);
+        let out =
+            JobStepRepo::fail_or_retry_attempt(&pool, job_id, "s", "b", Some(0), |_| 0).await?;
+        assert_eq!(out, FailOutcome::NotApplied);
+        let after = step().await?;
+        assert_eq!(after.status, before.status);
+        assert_eq!(after.retry_attempt, 1);
+        assert_eq!(after.started_at, before.started_at);
+    }
+
+    // The current attempt fails for good; its worker resumes afterwards.
+    assert!(JobStepRepo::mark_running_attempt(&pool, job_id, "s", worker, Some(1)).await?);
+    let out = JobStepRepo::fail_or_retry_attempt(&pool, job_id, "s", "c", Some(1), |_| 0).await?;
+    assert!(matches!(out, FailOutcome::Failed { attempt: 1, .. }));
+    assert!(!JobStepRepo::mark_running_attempt(&pool, job_id, "s", worker, Some(1)).await?);
+    assert!(!JobStepRepo::mark_completed_attempt(&pool, job_id, "s", None, Some(1)).await?);
+    assert_eq!(step().await?.status, "failed");
+
+    // A worker that does not send its attempt is not fenced.
+    assert!(JobStepRepo::mark_completed_attempt(&pool, job_id, "s", None, None).await?);
+    assert_eq!(step().await?.status, "completed");
+    Ok(())
+}
+
 #[tokio::test]
 async fn test_fail_or_retry_schedules_retry_when_budget_remains() -> Result<()> {
     let pool = setup_db().await?;
