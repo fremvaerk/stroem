@@ -66,6 +66,10 @@ pub struct ClaimedStep {
     pub runner: Option<String>,
     pub timeout_secs: Option<i32>,
     pub revision: Option<String>,
+    /// Attempt of the step (0 = first run); `None` from an older server.
+    /// Echoed in the start and complete reports, which the server fences on it.
+    #[serde(default)]
+    pub retry_attempt: Option<i32>,
     /// Name of the provider to use for agent steps (e.g. "anthropic").
     #[serde(default)]
     pub agent_provider_name: Option<String>,
@@ -146,6 +150,8 @@ struct ClaimResponse {
     pub runner: Option<String>,
     pub timeout_secs: Option<i32>,
     pub revision: Option<String>,
+    #[serde(default)]
+    pub retry_attempt: Option<i32>,
     pub agent_provider_name: Option<String>,
     pub agent_prompt: Option<Secret<String>>,
     pub agent_system_prompt: Option<Secret<String>>,
@@ -200,6 +206,15 @@ struct StepCompleteRequest {
     exit_code: i32,
     output: Option<serde_json::Value>,
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_attempt: Option<i32>,
+}
+
+#[derive(Debug, Serialize)]
+struct StepStartRequest {
+    worker_id: Uuid,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retry_attempt: Option<i32>,
 }
 
 /// The server answered 503 for a workspace tarball: its PinStore could not
@@ -418,6 +433,7 @@ impl ServerClient {
             runner: resp.runner,
             timeout_secs: resp.timeout_secs,
             revision: resp.revision,
+            retry_attempt: resp.retry_attempt,
             agent_provider_name: resp.agent_provider_name,
             agent_prompt: resp.agent_prompt,
             agent_system_prompt: resp.agent_system_prompt,
@@ -436,14 +452,16 @@ impl ServerClient {
         Ok(Some(step))
     }
 
-    /// Report that a step has started
+    /// Report that a step has started. `false` = the server answered 409: the
+    /// step no longer runs this attempt, so the worker must not run it.
     #[tracing::instrument(skip(self))]
     pub async fn report_step_start(
         &self,
         job_id: Uuid,
         step_name: &str,
         worker_id: Uuid,
-    ) -> Result<()> {
+        retry_attempt: Option<i32>,
+    ) -> Result<bool> {
         let url = format!(
             "{}/worker/jobs/{}/steps/{}/start",
             self.base_url, job_id, step_name
@@ -453,14 +471,20 @@ impl ServerClient {
             .client
             .post(&url)
             .header("Authorization", format!("Bearer {}", self.token))
-            .json(&serde_json::json!({ "worker_id": worker_id.to_string() }))
+            .json(&StepStartRequest {
+                worker_id,
+                retry_attempt,
+            })
             .send()
             .await
             .context("Failed to send step start request")?;
 
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Ok(false);
+        }
         Self::check_response(response, "Step start").await?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Report that a step has completed
@@ -469,6 +493,7 @@ impl ServerClient {
         &self,
         job_id: Uuid,
         step_name: &str,
+        retry_attempt: Option<i32>,
         exit_code: i32,
         output: Option<serde_json::Value>,
         error: Option<String>,
@@ -481,6 +506,7 @@ impl ServerClient {
             exit_code,
             output,
             error,
+            retry_attempt,
         };
 
         let response = self
@@ -1258,6 +1284,7 @@ mod tests {
             runner: Some("local".to_string()),
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: Some(Secret::new(format!("use {SENTINEL}"))),
             agent_system_prompt: Some(Secret::new(format!("key={SENTINEL}"))),
@@ -1300,6 +1327,7 @@ mod tests {
             runner: None,
             timeout_secs: None,
             revision: Some("deadbeef".to_string()),
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -1323,6 +1351,7 @@ mod tests {
         // Without revision field
         let step_without_revision = ClaimedStep {
             revision: None,
+            retry_attempt: None,
             ..step_with_revision
         };
         let json2 = serde_json::to_value(&step_without_revision).unwrap();

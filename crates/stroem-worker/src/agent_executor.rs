@@ -464,6 +464,7 @@ mod tests {
             runner: None,
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: Some("anthropic".to_string()),
             agent_prompt: Some(Secret::new("Hello world".to_string())),
             agent_system_prompt: None,

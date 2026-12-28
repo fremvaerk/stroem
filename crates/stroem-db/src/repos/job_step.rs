@@ -802,21 +802,37 @@ impl JobStepRepo {
         step_name: &str,
         worker_id: Uuid,
     ) -> Result<()> {
-        sqlx::query(
+        Self::mark_running_attempt(pool, job_id, step_name, worker_id, None)
+            .await
+            .map(drop)
+    }
+
+    /// [`Self::mark_running`], with `attempt` only while the step is
+    /// `running` at that attempt. Returns whether it wrote.
+    pub async fn mark_running_attempt(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        worker_id: Uuid,
+        attempt: Option<i32>,
+    ) -> Result<bool> {
+        let r = sqlx::query(
             r#"
             UPDATE job_step
             SET status = 'running', worker_id = $1, started_at = NOW()
             WHERE job_id = $2 AND step_name = $3
+              AND ($4::int IS NULL OR (retry_attempt = $4 AND status = 'running'))
             "#,
         )
         .bind(worker_id)
         .bind(job_id)
         .bind(step_name)
+        .bind(attempt)
         .execute(pool)
         .await
         .context("Failed to mark step as running")?;
 
-        Ok(())
+        Ok(r.rows_affected() == 1)
     }
 
     /// Mark step as running (server-side, no worker — used for type: task steps)
@@ -940,21 +956,37 @@ impl JobStepRepo {
         step_name: &str,
         output: Option<JsonValue>,
     ) -> Result<()> {
-        sqlx::query(
+        Self::mark_completed_attempt(pool, job_id, step_name, output, None)
+            .await
+            .map(drop)
+    }
+
+    /// [`Self::mark_completed`], with `attempt` only while the step is
+    /// `running` at that attempt. Returns whether it wrote.
+    pub async fn mark_completed_attempt(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        output: Option<JsonValue>,
+        attempt: Option<i32>,
+    ) -> Result<bool> {
+        let r = sqlx::query(
             r#"
             UPDATE job_step
             SET status = 'completed', output = $1, completed_at = NOW()
             WHERE job_id = $2 AND step_name = $3
+              AND ($4::int IS NULL OR (retry_attempt = $4 AND status = 'running'))
             "#,
         )
         .bind(output)
         .bind(job_id)
         .bind(step_name)
+        .bind(attempt)
         .execute(pool)
         .await
         .context("Failed to mark step as completed")?;
 
-        Ok(())
+        Ok(r.rows_affected() == 1)
     }
 
     /// Mark step as failed with error message
@@ -1113,6 +1145,31 @@ impl JobStepRepo {
             delay_for,
             expected_claim,
             None,
+            None,
+        )
+        .await
+    }
+
+    /// [`Self::fail_or_retry`] for a worker's report of `attempt`: `NotApplied`
+    /// unless the step is `running` at that attempt. `None` = the worker did not say.
+    pub async fn fail_or_retry_attempt(
+        pool: &PgPool,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+        attempt: Option<i32>,
+        delay_for: impl FnOnce(&JobStepRow) -> u64,
+    ) -> Result<FailOutcome> {
+        Self::fail_or_retry_inner(
+            pool,
+            job_id,
+            step_name,
+            error,
+            &[],
+            delay_for,
+            None,
+            attempt,
+            None,
         )
         .await
     }
@@ -1145,6 +1202,7 @@ impl JobStepRepo {
             &[StepStatus::Running],
             delay_for,
             None,
+            None,
             Some(task),
         )
         .await
@@ -1159,6 +1217,7 @@ impl JobStepRepo {
         expected: &[StepStatus],
         delay_for: impl FnOnce(&JobStepRow) -> u64,
         expected_claim: Option<ClaimIdentity>,
+        expected_attempt: Option<i32>,
         task: Option<TaskFailure>,
     ) -> Result<FailOutcome> {
         let mut tx = pool.begin().await.context("begin fail_or_retry")?;
@@ -1207,6 +1266,15 @@ impl JobStepRepo {
                 }
                 return Ok(FailOutcome::NotApplied);
             }
+        }
+
+        if expected_attempt.is_some_and(|attempt| {
+            attempt != row.retry_attempt || row.status != StepStatus::Running.as_ref()
+        }) {
+            if let Err(e) = tx.rollback().await {
+                tracing::debug!("fail_or_retry rollback after NotApplied: {e:#}");
+            }
+            return Ok(FailOutcome::NotApplied);
         }
 
         if let Some(t) = task {

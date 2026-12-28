@@ -328,6 +328,17 @@ tasks:
 
 On success (before exhausting retries), `on_success` hooks fire normally.
 
+### Retry + pods
+
+When a worker dies, the pod of its `runner: pod` or `type: pod` step can keep running. A retry of that step deletes the pod of the earlier attempt and waits until it is gone before it creates its own, so that two attempts do not write the same data at the same time. The step log shows which pod it waits for.
+
+- The wait counts toward the step's `timeout`. It ends after 5 minutes, or after the pod's own `terminationGracePeriodSeconds` plus 1 minute when that is longer. If the pod is still there, the attempt fails and no new pod is created. A pod on a lost node stays until Kubernetes removes the node: choose a `delay` and `max_attempts` that cover this time.
+- The worker needs the `list` permission on pods (the Helm chart grants it).
+- One narrow case remains: a worker that lost its connection to the server just before it created its pod can create it after the retry has looked for old pods. Make a step safe to run twice if this would damage data.
+- Workers that can claim the same pod steps must use the same cluster and namespace; a retry looks for the earlier pod only where its own worker creates pods.
+
+This needs a release after v0.18.7 on every server replica and every worker. Upgrade the servers first, then all workers at once (with the Helm chart: `--set worker.strategy.type=Recreate`), when no pod step with `retry:` runs: while old and new workers run together, an old worker can start a retry beside a pod that still runs.
+
 ### Retry + cancellation
 
 When a job is cancelled, its steps are not retried, whatever retry budget they have left. A step that a worker runs is stopped and ends `failed` (or `completed`, if it finished before the worker saw the cancellation). A running `type: task` step, a `type: task` step that waits for its next attempt, and the row of a running `for_each` step, end `cancelled`. This also applies to a child job that the server cancels when its parent `type: task` step times out or retries.

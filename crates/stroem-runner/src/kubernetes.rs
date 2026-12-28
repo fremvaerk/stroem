@@ -1,3 +1,6 @@
+use crate::pod_replace::{
+    create_pod, delete_only, stamp_identity, Created, ReplaceTiming, JOB_ID_LABEL,
+};
 use crate::script_exec;
 use crate::traits::{
     parse_output_line, LogCallback, LogLine, LogStream, RunConfig, RunInputs, RunResult, Runner,
@@ -7,7 +10,7 @@ use anyhow::{bail, Context, Result};
 use async_trait::async_trait;
 use futures_util::io::AsyncBufReadExt;
 use k8s_openapi::api::core::v1::Pod;
-use kube::api::{Api, DeleteParams, LogParams, PostParams};
+use kube::api::{Api, LogParams};
 use kube::Client;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -21,10 +24,6 @@ use stroem_common::file_field::CANONICAL_INPUTS_ROOT;
 /// Kubernetes caps label values at 63 characters. Pod names may be longer DNS
 /// subdomains, but Strøm keeps them to a 63-char DNS-1123 label for compatibility.
 const K8S_NAME_MAX: usize = 63;
-
-/// Annotation carrying the step's exact name. The `stroem.io/step` label only holds a
-/// sanitized form (`step[0]` → `step-0`); annotation values have no character restrictions.
-const STEP_NAME_ANNOTATION: &str = "stroem.io/step-name";
 
 /// Where the `workspace-init` container saves the tarball before extracting it.
 const INIT_ARCHIVE_PATH: &str = "/tmp/workspace.tar.gz";
@@ -602,7 +601,11 @@ impl KubeRunner {
     /// Format: `stroem-{job_id_8chars}-{task}-{step}`, at most 63 chars. The job_id
     /// prefix comes first so truncation never drops it; a truncated name ends in a
     /// hash of the untruncated inputs.
-    fn pod_name(job_id: &str, step_name: &str, task_name: &str) -> String {
+    ///
+    /// A retry (attempt n ≥ 1) appends `-r{n}-{hash}` after the cut, so the attempt is
+    /// never lost. The hash covers the attempt too: `x` at attempt 1 and the first attempt
+    /// of a step named `x-r1` stay apart.
+    fn pod_name(job_id: &str, step_name: &str, task_name: &str, attempt: Option<u32>) -> String {
         let job_short: String = job_id.chars().take(8).collect();
         let task_sanitized = Self::sanitize_k8s_name(task_name);
         let step_sanitized = Self::sanitize_k8s_name(step_name);
@@ -613,6 +616,11 @@ impl KubeRunner {
         } else {
             format!("stroem-{}-{}-{}", job_short, task_sanitized, step_sanitized)
         };
+        if let Some(n) = attempt.filter(|n| *n > 0) {
+            let inputs = [job_id, task_name, step_name, &n.to_string()].join("\0");
+            let suffix = format!("-r{n}-{:08x}", fnv1a_32(inputs.into_bytes()));
+            return Self::with_suffix(&name, &suffix);
+        }
         if name.len() <= K8S_NAME_MAX {
             // A step that sanitizes to empty leaves a trailing dash.
             return name.trim_end_matches('-').to_string();
@@ -620,7 +628,11 @@ impl KubeRunner {
         // Truncation cuts the end of the name, which is where a for_each instance index
         // lives: a hash of the untruncated inputs keeps `step[10]` and `step[11]` apart.
         let hash = fnv1a_32([job_id, task_name, step_name].join("\0").into_bytes());
-        let suffix = format!("-{hash:08x}");
+        Self::with_suffix(&name, &format!("-{hash:08x}"))
+    }
+
+    /// `name` cut so that it and `suffix` fit in K8S_NAME_MAX chars.
+    fn with_suffix(name: &str, suffix: &str) -> String {
         let head: String = name.chars().take(K8S_NAME_MAX - suffix.len()).collect();
         format!("{}{}", head.trim_end_matches('-'), suffix)
     }
@@ -649,16 +661,14 @@ impl KubeRunner {
         capped.trim_end_matches(not_alnum).to_string()
     }
 
-    /// Labels identifying the job, task and step a pod runs. Strøm never selects pods by
-    /// them, but every value must pass the API server's label-value validation or the pod
-    /// is rejected before it exists (a for_each instance is named `step[i]`).
+    /// Labels identifying the job, task and step a pod runs. Strøm selects pods by the job
+    /// id only (`pod_replace`). Every value must pass the API server's label-value
+    /// validation or the pod is rejected before it exists (a for_each instance is named
+    /// `step[i]`).
     fn step_labels(job_id: &str, task_name: &str, step_name: &str) -> HashMap<String, String> {
         let mut labels = HashMap::new();
         labels.insert("app".to_string(), "stroem-step".to_string());
-        labels.insert(
-            "stroem.io/job-id".to_string(),
-            Self::sanitize_label_value(job_id),
-        );
+        labels.insert(JOB_ID_LABEL.to_string(), Self::sanitize_label_value(job_id));
         labels.insert(
             "stroem.io/step".to_string(),
             Self::sanitize_label_value(step_name),
@@ -669,14 +679,6 @@ impl KubeRunner {
             labels.insert("stroem.io/task".to_string(), task_label);
         }
         labels
-    }
-
-    /// Record the step's exact, unsanitized name on the pod (see [`STEP_NAME_ANNOTATION`]).
-    fn annotate_step_name(pod: &mut Pod, step_name: &str) {
-        pod.metadata
-            .annotations
-            .get_or_insert_with(Default::default)
-            .insert(STEP_NAME_ANNOTATION.to_string(), step_name.to_string());
     }
 
     /// Extract workspace name from the workdir or env
@@ -1282,6 +1284,16 @@ async fn kube_client() -> Result<Client, kube::Error> {
     Client::try_from(config)
 }
 
+/// The pod this worker created. Another UID under its name is the pod of another
+/// attempt (an older server gives both the same name): never read its status as ours.
+pub(crate) async fn get_own_pod(pods: &Api<Pod>, name: &str, uid: Option<&str>) -> Result<Pod> {
+    let pod = pods.get(name).await.context("Failed to get pod status")?;
+    if uid.is_some() && pod.metadata.uid.as_deref() != uid {
+        bail!("Pod {name} was replaced by the pod of another attempt");
+    }
+    Ok(pod)
+}
+
 #[async_trait]
 impl Runner for KubeRunner {
     async fn execute(
@@ -1295,29 +1307,25 @@ impl Runner for KubeRunner {
             .context("Failed to create Kubernetes client")?;
 
         let workspace_name = Self::workspace_from_config(&config);
-        let job_id = config
-            .env
-            .get("STROEM_JOB_ID")
-            .cloned()
-            .unwrap_or_else(|| "unknown".to_string());
         let task_name = config
             .env
             .get("STROEM_TASK_NAME")
             .cloned()
             .unwrap_or_default();
-        let step_name = config
-            .env
-            .get("STROEM_STEP_NAME")
-            .cloned()
-            .unwrap_or_else(|| "step".to_string());
+        let (job_id, step_name, attempt) = match &config.claim {
+            Some(c) => (c.job_id.clone(), c.step_name.clone(), c.attempt),
+            None => ("unknown".to_string(), "step".to_string(), None),
+        };
 
-        let pod_name = Self::pod_name(&job_id, &step_name, &task_name);
+        let pod_name = Self::pod_name(&job_id, &step_name, &task_name, attempt);
         let labels = Self::step_labels(&job_id, &task_name, &step_name);
 
         let mut pod_spec = self
             .build_pod_spec(&pod_name, &config, &workspace_name, labels)
             .context("Failed to build pod spec")?;
-        Self::annotate_step_name(&mut pod_spec, &step_name);
+        if let Some(claim) = &config.claim {
+            stamp_identity(&mut pod_spec, claim);
+        }
 
         // Use namespace from pod spec (set via manifest override) or fall back to configured default
         let ns = pod_spec
@@ -1329,9 +1337,41 @@ impl Runner for KubeRunner {
 
         // Create the pod
         tracing::info!("Creating pod: {} in namespace: {}", pod_name, ns);
-        pods.create(&PostParams::default(), &pod_spec)
-            .await
-            .context("Failed to create pod")?;
+        let log = |line: String| {
+            tracing::info!("{line}");
+            if let Some(cb) = &log_callback {
+                cb(LogLine {
+                    stream: LogStream::Stderr,
+                    line,
+                    timestamp: chrono::Utc::now(),
+                });
+            }
+        };
+        let created = create_pod(
+            &pods,
+            &pod_spec,
+            config.claim.as_ref(),
+            ReplaceTiming::default(),
+            &cancel_token,
+            &log,
+        )
+        .await?;
+        // The name as created: a manifest's `metadata.name` replaces the generated one.
+        let (pod_name, own_uid, delete_own) = match created {
+            Created::Pod(pod) => {
+                let delete_own = delete_only(pod.metadata.uid.as_deref(), pod.spec.as_ref());
+                let name = pod.metadata.name.unwrap_or(pod_name);
+                (name, pod.metadata.uid, delete_own)
+            }
+            Created::Cancelled => {
+                return Ok(RunResult {
+                    exit_code: -1,
+                    stdout: String::new(),
+                    stderr: "Job cancelled".to_string(),
+                    output: None,
+                })
+            }
+        };
 
         // Phase 1: Wait for step container to start or pod to reach terminal state.
         // We need the container to be Running before we can start a follow log stream.
@@ -1343,7 +1383,7 @@ impl Runner for KubeRunner {
             tokio::select! {
                 _ = cancel_token.cancelled() => {
                     tracing::info!("Cancellation requested, deleting pod {}", pod_name);
-                    if let Err(e) = pods.delete(&pod_name, &DeleteParams::default()).await {
+                    if let Err(e) = pods.delete(&pod_name, &delete_own).await {
                         tracing::warn!("Failed to delete pod {} on cancel: {:#}", pod_name, e);
                     }
                     return Ok(RunResult {
@@ -1356,10 +1396,7 @@ impl Runner for KubeRunner {
                 _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
             }
 
-            let pod = pods
-                .get(&pod_name)
-                .await
-                .context("Failed to get pod status")?;
+            let pod = get_own_pod(&pods, &pod_name, own_uid.as_deref()).await?;
 
             match classify_pod_status(&pod) {
                 Some(PodPhaseStatus::Succeeded) => {
@@ -1530,7 +1567,7 @@ impl Runner for KubeRunner {
                     _ = cancel_token.cancelled() => {
                         tracing::info!("Cancellation requested, deleting pod {}", pod_name);
                         log_abort.abort();
-                        if let Err(e) = pods.delete(&pod_name, &DeleteParams::default()).await {
+                        if let Err(e) = pods.delete(&pod_name, &delete_own).await {
                             tracing::warn!("Failed to delete pod {} on cancel: {:#}", pod_name, e);
                         }
                         return Ok(RunResult {
@@ -1543,11 +1580,11 @@ impl Runner for KubeRunner {
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {}
                 }
 
-                let pod = match pods.get(&pod_name).await {
+                let pod = match get_own_pod(&pods, &pod_name, own_uid.as_deref()).await {
                     Ok(p) => p,
                     Err(e) => {
                         log_abort.abort();
-                        break Some(anyhow::Error::from(e).context("Failed to get pod status"));
+                        break Some(e);
                     }
                 };
 
@@ -1614,7 +1651,7 @@ impl Runner for KubeRunner {
             }
 
             // Always clean up the pod before propagating any poll error.
-            if let Err(e) = pods.delete(&pod_name, &DeleteParams::default()).await {
+            if let Err(e) = pods.delete(&pod_name, &delete_own).await {
                 tracing::warn!("Failed to delete pod {}: {:#}", pod_name, e);
             }
 
@@ -1631,7 +1668,7 @@ impl Runner for KubeRunner {
         }
 
         // Phase 3: Cleanup — delete pod and return result (post-mortem path only).
-        if let Err(e) = pods.delete(&pod_name, &DeleteParams::default()).await {
+        if let Err(e) = pods.delete(&pod_name, &delete_own).await {
             tracing::warn!("Failed to delete pod {}: {:#}", pod_name, e);
         }
 
@@ -1647,6 +1684,8 @@ impl Runner for KubeRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pod_replace::{ATTEMPT_ANNOTATION, STEP_NAME_ANNOTATION};
+    use crate::traits::StepClaim;
 
     /// Kubernetes label-value rule: empty, or at most 63 chars of `[-A-Za-z0-9_.]`
     /// starting and ending with an alphanumeric.
@@ -1734,6 +1773,57 @@ mod tests {
         assert!(is_valid_label_value(&v));
     }
 
+    fn claim(step: &str, attempt: Option<u32>) -> StepClaim {
+        StepClaim {
+            job_id: "64cbab91-b444".to_string(),
+            step_name: step.to_string(),
+            attempt,
+        }
+    }
+
+    #[test]
+    fn test_pod_name_first_attempt_keeps_its_name() {
+        for step in ["deploy", &"s".repeat(80)] {
+            assert_eq!(
+                KubeRunner::pod_name("64cbab91-b444", step, "task", Some(0)),
+                KubeRunner::pod_name("64cbab91-b444", step, "task", None),
+            );
+        }
+    }
+
+    #[test]
+    fn test_pod_name_carries_the_attempt() {
+        let name = KubeRunner::pod_name("64cbab91-b444", "deploy", "task", Some(2));
+        assert!(
+            name.starts_with("stroem-64cbab91-task-deploy-r2-"),
+            "{name}"
+        );
+    }
+
+    #[test]
+    fn test_pod_name_attempts_and_instances_stay_distinct_and_short() {
+        let mut seen = HashSet::new();
+        for step in ["x[0]".to_string(), "x-0".to_string(), "x-0-r1".to_string()]
+            .into_iter()
+            .chain((10..13).map(|i| format!("{}[{i}]", "long-step-".repeat(8))))
+        {
+            for attempt in [1, 2, 11, u32::MAX] {
+                let name = KubeRunner::pod_name("64cbab91-b444", &step, "task", Some(attempt));
+                assert!(is_valid_dns1123_label(&name), "{name}");
+                assert!(name.contains(&format!("-r{attempt}-")), "{name}");
+                assert!(seen.insert(name.clone()), "duplicate {name}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_pod_name_retry_differs_from_a_step_named_like_it() {
+        assert_ne!(
+            KubeRunner::pod_name("64cbab91-b444", "x", "task", Some(1)),
+            KubeRunner::pod_name("64cbab91-b444", "x-r1", "task", Some(0)),
+        );
+    }
+
     #[test]
     fn test_annotate_step_name_keeps_raw_name_and_manifest_annotations() {
         let mut pod = Pod::default();
@@ -1742,7 +1832,7 @@ mod tests {
                 .into_iter()
                 .collect(),
         );
-        KubeRunner::annotate_step_name(&mut pod, "ml-impressions[0]");
+        stamp_identity(&mut pod, &claim("ml-impressions[0]", None));
         let annotations = pod.metadata.annotations.unwrap();
         assert_eq!(annotations[STEP_NAME_ANNOTATION], "ml-impressions[0]");
         assert_eq!(annotations["team"], "data");
@@ -1753,8 +1843,8 @@ mod tests {
         // Truncation cuts the END of the name, which is where the instance index lives:
         // without a disambiguating suffix `[10]` and `[11]` became the same pod name.
         let task = "ai-traffic-model-historical-backfill";
-        let a = KubeRunner::pod_name("64cbab91-b444", "ml-traffic-impressions[10]", task);
-        let b = KubeRunner::pod_name("64cbab91-b444", "ml-traffic-impressions[11]", task);
+        let a = KubeRunner::pod_name("64cbab91-b444", "ml-traffic-impressions[10]", task, None);
+        let b = KubeRunner::pod_name("64cbab91-b444", "ml-traffic-impressions[11]", task, None);
         assert_ne!(a, b);
         for name in [&a, &b] {
             assert!(is_valid_dns1123_label(name), "invalid pod name {name:?}");
@@ -1763,14 +1853,14 @@ mod tests {
         // Deterministic for the same inputs.
         assert_eq!(
             a,
-            KubeRunner::pod_name("64cbab91-b444", "ml-traffic-impressions[10]", task)
+            KubeRunner::pod_name("64cbab91-b444", "ml-traffic-impressions[10]", task, None)
         );
     }
 
     #[test]
     fn test_pod_name_step_sanitizing_to_empty_has_no_trailing_dash() {
         for step in ["", "[]", "!@#$"] {
-            let name = KubeRunner::pod_name("12345678", step, "task");
+            let name = KubeRunner::pod_name("12345678", step, "task", None);
             assert_eq!(name, "stroem-12345678-task", "step {step:?}");
         }
     }
@@ -1778,11 +1868,11 @@ mod tests {
     #[test]
     fn test_pod_name_63_64_char_boundary() {
         // "stroem-12345678-" is 16 chars and "t-" another 2: a 45-char step makes 63.
-        let at_limit = KubeRunner::pod_name("12345678", &"s".repeat(45), "t");
+        let at_limit = KubeRunner::pod_name("12345678", &"s".repeat(45), "t", None);
         assert_eq!(at_limit.len(), 63);
         assert_eq!(at_limit, format!("stroem-12345678-t-{}", "s".repeat(45)));
 
-        let over = KubeRunner::pod_name("12345678", &"s".repeat(46), "t");
+        let over = KubeRunner::pod_name("12345678", &"s".repeat(46), "t", None);
         assert!(is_valid_dns1123_label(&over), "invalid pod name {over:?}");
         assert!(over.len() <= 63);
         assert_ne!(over, at_limit);
@@ -1793,7 +1883,7 @@ mod tests {
         // "stroem-12345678-" (16) + a 37-char task puts the task/step '-' at the
         // 54th char, exactly where the head is cut before the 9-char hash suffix.
         let task = "a".repeat(37);
-        let name = KubeRunner::pod_name("12345678", &"b".repeat(20), &task);
+        let name = KubeRunner::pod_name("12345678", &"b".repeat(20), &task, None);
         assert!(is_valid_dns1123_label(&name), "invalid pod name {name:?}");
         assert!(!name.contains("--"), "double dash in {name:?}");
     }
@@ -1815,34 +1905,40 @@ mod tests {
                 "annotations": {
                     "team": "data",
                     STEP_NAME_ANNOTATION: "spoofed",
-                }
+                    ATTEMPT_ANNOTATION: "7",
+                },
+                "labels": { JOB_ID_LABEL: "spoofed", "team": "data" }
             }
         })));
         let labels = KubeRunner::step_labels("12345678", "task", "ml-impressions[0]");
         let mut pod = runner
             .build_pod_spec("test-pod", &config, "default", labels)
             .unwrap();
-        KubeRunner::annotate_step_name(&mut pod, "ml-impressions[0]");
+        stamp_identity(&mut pod, &claim("ml-impressions[0]", None));
 
         let annotations = pod.metadata.annotations.clone().unwrap();
         assert_eq!(annotations[STEP_NAME_ANNOTATION], "ml-impressions[0]");
         assert_eq!(annotations["team"], "data");
-        assert_eq!(
-            pod.metadata.labels.unwrap()["stroem.io/step"],
-            "ml-impressions-0"
-        );
+        assert!(!annotations.contains_key(ATTEMPT_ANNOTATION));
+        let labels = pod.metadata.labels.clone().unwrap();
+        assert_eq!(labels["stroem.io/step"], "ml-impressions-0");
+        assert_eq!(labels[JOB_ID_LABEL], "64cbab91-b444");
+        assert_eq!(labels["team"], "data");
+
+        stamp_identity(&mut pod, &claim("ml-impressions[0]", Some(1)));
+        assert_eq!(pod.metadata.annotations.unwrap()[ATTEMPT_ANNOTATION], "1");
     }
 
     #[test]
     fn test_pod_name_for_each_instance_short_name_unchanged() {
-        let name = KubeRunner::pod_name("64cbab91-b444", "ml-impressions[0]", "backfill");
+        let name = KubeRunner::pod_name("64cbab91-b444", "ml-impressions[0]", "backfill", None);
         assert_eq!(name, "stroem-64cbab91-backfill-ml-impressions-0");
     }
 
     #[test]
     fn test_pod_name_with_task() {
         // Format: stroem-{job_short}-{task}-{step}
-        let name = KubeRunner::pod_name("abcdef12-3456-7890", "my-step-name", "deploy-api");
+        let name = KubeRunner::pod_name("abcdef12-3456-7890", "my-step-name", "deploy-api", None);
         assert_eq!(name, "stroem-abcdef12-deploy-api-my-step-name");
         assert!(name.len() <= 63);
     }
@@ -1850,21 +1946,21 @@ mod tests {
     #[test]
     fn test_pod_name_without_task() {
         // Format falls back to: stroem-{job_short}-{step}
-        let name = KubeRunner::pod_name("abcdef12-3456-7890", "my-step-name", "");
+        let name = KubeRunner::pod_name("abcdef12-3456-7890", "my-step-name", "", None);
         assert_eq!(name, "stroem-abcdef12-my-step-name");
         assert!(name.len() <= 63);
     }
 
     #[test]
     fn test_pod_name_sanitization() {
-        let name = KubeRunner::pod_name("12345678", "Step With Spaces!", "My Task");
+        let name = KubeRunner::pod_name("12345678", "Step With Spaces!", "My Task", None);
         assert_eq!(name, "stroem-12345678-my-task-step-with-spaces");
     }
 
     #[test]
     fn test_pod_name_truncation() {
         let long_step = "a".repeat(100);
-        let name = KubeRunner::pod_name("12345678", &long_step, "my-task");
+        let name = KubeRunner::pod_name("12345678", &long_step, "my-task", None);
         assert!(name.len() <= 63);
         // job_short is placed early so it's never truncated
         assert!(name.starts_with("stroem-12345678-"));
@@ -1873,7 +1969,7 @@ mod tests {
     #[test]
     fn test_pod_name_truncation_no_trailing_dash() {
         let step = format!("{}-x", "a".repeat(50));
-        let name = KubeRunner::pod_name("12345678", &step, "task");
+        let name = KubeRunner::pod_name("12345678", &step, "task", None);
         assert!(name.len() <= 63);
         assert!(!name.ends_with('-'));
     }
@@ -1883,7 +1979,7 @@ mod tests {
         // Even with very long task + step, job_short is always present
         let long_task = "a".repeat(40);
         let long_step = "b".repeat(40);
-        let name = KubeRunner::pod_name("abcd1234", &long_step, &long_task);
+        let name = KubeRunner::pod_name("abcd1234", &long_step, &long_task, None);
         assert!(name.len() <= 63);
         assert!(name.starts_with("stroem-abcd1234-"));
         assert!(!name.ends_with('-'));
@@ -1892,7 +1988,7 @@ mod tests {
     #[test]
     fn test_pod_name_unicode_replaced_with_dash() {
         // Unicode chars like ë, â are not ASCII alphanumeric → replaced with dash
-        let name = KubeRunner::pod_name("12345678", "step", "dëploy-tâsk");
+        let name = KubeRunner::pod_name("12345678", "step", "dëploy-tâsk", None);
         assert!(
             name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'),
             "Pod name contains non-ASCII characters: {}",
@@ -1905,28 +2001,28 @@ mod tests {
     #[test]
     fn test_pod_name_task_all_special_chars() {
         // Task that sanitizes entirely to empty → falls back to no-task format
-        let name = KubeRunner::pod_name("12345678", "deploy", "!@#$");
+        let name = KubeRunner::pod_name("12345678", "deploy", "!@#$", None);
         assert_eq!(name, "stroem-12345678-deploy");
     }
 
     #[test]
     fn test_pod_name_task_only_dashes() {
         // "---" → sanitize → trim → "" → no-task format
-        let name = KubeRunner::pod_name("12345678", "build", "---");
+        let name = KubeRunner::pod_name("12345678", "build", "---", None);
         assert_eq!(name, "stroem-12345678-build");
     }
 
     #[test]
     fn test_pod_name_consecutive_dashes_collapsed() {
         // "my--task" after sanitization has consecutive dashes → collapsed
-        let name = KubeRunner::pod_name("12345678", "step", "my--task");
+        let name = KubeRunner::pod_name("12345678", "step", "my--task", None);
         assert_eq!(name, "stroem-12345678-my-task-step");
     }
 
     #[test]
     fn test_pod_name_dot_separator_in_library_task() {
         // Library tasks use dot separator: "common.slack-notify" → "common-slack-notify"
-        let name = KubeRunner::pod_name("12345678", "notify", "common.slack-notify");
+        let name = KubeRunner::pod_name("12345678", "notify", "common.slack-notify", None);
         assert_eq!(name, "stroem-12345678-common-slack-notify-notify");
     }
 
@@ -1990,6 +2086,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2070,6 +2167,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2127,6 +2225,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2181,6 +2280,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2254,6 +2354,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2329,6 +2430,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2409,6 +2511,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2484,6 +2587,7 @@ mod tests {
             global_state_out_dir: Some("/tmp/global-state-out".to_string()),
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2568,6 +2672,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2630,6 +2735,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2671,6 +2777,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -2734,6 +2841,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: revision.map(str::to_string),
+            claim: None,
             inputs: None,
         }
     }
@@ -3643,6 +3751,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -3710,6 +3819,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -3758,6 +3868,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -3859,6 +3970,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         }
     }
@@ -4010,6 +4122,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let pod = runner
@@ -4149,6 +4262,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let pod = runner
@@ -4211,6 +4325,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let pod = runner
@@ -4285,6 +4400,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let pod = runner
@@ -4335,6 +4451,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let pod = runner
@@ -4384,6 +4501,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let pod = runner
@@ -5240,6 +5358,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -5293,6 +5412,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 

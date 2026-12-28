@@ -31,6 +31,7 @@ docker = ["bollard", "futures-util"]
 kubernetes = ["kube", "k8s-openapi", "futures-util", "url"]
 
 [dev-dependencies]
+rustls = { workspace = true, features = ["ring"] }
 tempfile = "3"
 tokio.workspace = true
 wiremock = "0.6"

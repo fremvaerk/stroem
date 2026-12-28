@@ -672,6 +672,39 @@ impl Settlement {
         )
         .await
         .with_context(|| format!("fail_or_retry for step '{}' of job {}", step_name, job_id))?;
+        self.after_step_failure(job_id, step_name, outcome).await
+    }
+
+    /// [`step_failed`](Self::step_failed) for a worker's own report. With an
+    /// `attempt` it applies only while the step runs that attempt
+    /// (`NotApplied` otherwise): a worker that was cut off while its step was
+    /// retried must not fail the retry. `None` = an older worker, not fenced.
+    pub async fn worker_step_failed(
+        &self,
+        job_id: Uuid,
+        step_name: &str,
+        error: &str,
+        attempt: Option<i32>,
+    ) -> Result<FailOutcome> {
+        let outcome = JobStepRepo::fail_or_retry_attempt(
+            &self.pool,
+            job_id,
+            step_name,
+            error,
+            attempt,
+            retry::compute_retry_delay,
+        )
+        .await
+        .with_context(|| format!("fail_or_retry for step '{}' of job {}", step_name, job_id))?;
+        self.after_step_failure(job_id, step_name, outcome).await
+    }
+
+    async fn after_step_failure(
+        &self,
+        job_id: Uuid,
+        step_name: &str,
+        outcome: FailOutcome,
+    ) -> Result<FailOutcome> {
         if let Some(line) = retry::retry_log_line(step_name, &outcome) {
             self.server_log(job_id, &line).await;
         }

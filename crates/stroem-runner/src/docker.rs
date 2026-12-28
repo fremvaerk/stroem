@@ -551,6 +551,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -602,6 +603,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -636,6 +638,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -676,6 +679,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -725,6 +729,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -761,6 +766,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -797,6 +803,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -838,6 +845,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -884,6 +892,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -924,6 +933,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -966,6 +976,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1000,6 +1011,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1039,6 +1051,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1075,6 +1088,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1127,6 +1141,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1173,6 +1188,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1214,6 +1230,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1250,6 +1267,7 @@ mod tests {
             global_state_out_dir: Some("/tmp/global-state-out".to_string()),
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1295,6 +1313,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: Some("/tmp/art-abc".to_string()),
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let container = DockerRunner::build_container_config(&config);
@@ -1332,6 +1351,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: Some("/tmp/art-xyz".to_string()),
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
         let container = DockerRunner::build_container_config(&config);
@@ -1363,6 +1383,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs,
         }
     }
@@ -1469,6 +1490,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1504,6 +1526,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1543,6 +1566,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
@@ -1585,6 +1609,7 @@ mod tests {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: None,
+            claim: None,
             inputs: None,
         };
 
