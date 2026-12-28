@@ -80,8 +80,20 @@ pub struct RunConfig {
     /// that fetch the workspace themselves (KubeRunner's init container) must
     /// request exactly this revision; `None` means the server's live one.
     pub workspace_revision: Option<String>,
+    /// The claimed step execution; `None` for a local CLI run.
+    pub claim: Option<StepClaim>,
     /// File inputs of the job (mounted read-only at `/inputs`); `None` = no file inputs.
     pub inputs: Option<RunInputs>,
+}
+
+/// Which step execution this is, as the server handed it out. KubeRunner decides by it
+/// which pods it may delete, so it never comes from `env`, which a workflow can set.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StepClaim {
+    pub job_id: String,
+    pub step_name: String,
+    /// 0 = first run; `None` = unknown (a server that does not send it).
+    pub attempt: Option<u32>,
 }
 
 /// File inputs a step reads: the worker-side directory holding them and the claimed files.

@@ -7,11 +7,13 @@ pub mod docker;
 
 #[cfg(feature = "kubernetes")]
 pub mod kubernetes;
+#[cfg(feature = "kubernetes")]
+mod pod_replace;
 
 pub use shell::ShellRunner;
 pub use traits::{
     parse_global_state_line, parse_output_line, parse_state_line, LogCallback, LogLine, LogStream,
-    RunConfig, RunResult, Runner, RunnerMode,
+    RunConfig, RunResult, Runner, RunnerMode, StepClaim,
 };
 
 #[cfg(feature = "docker")]

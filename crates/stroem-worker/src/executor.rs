@@ -3,7 +3,9 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError};
 use stroem_common::models::job::ActionType;
 use stroem_runner::traits::RunInputs;
-use stroem_runner::{LogCallback, LogLine, RunConfig, RunResult, Runner, RunnerMode, ShellRunner};
+use stroem_runner::{
+    LogCallback, LogLine, RunConfig, RunResult, Runner, RunnerMode, ShellRunner, StepClaim,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::client::{ClaimedStep, ServerClient};
@@ -554,6 +556,11 @@ impl StepExecutor {
             global_state_out_dir: None,
             artifacts_out_dir: None,
             workspace_revision: step.revision.clone(),
+            claim: Some(StepClaim {
+                job_id: step.job_id.to_string(),
+                step_name: step.step_name.clone(),
+                attempt: step.retry_attempt.and_then(|n| u32::try_from(n).ok()),
+            }),
             inputs,
         })
     }
@@ -579,6 +586,7 @@ mod tests {
             runner: None,
             timeout_secs: None,
             revision: None,
+            retry_attempt: None,
             agent_provider_name: None,
             agent_prompt: None,
             agent_system_prompt: None,
@@ -586,7 +594,6 @@ mod tests {
             agent_state: None,
             agent_tool_tasks: None,
             event_source_config: None,
-            retry_attempt: None,
             state_storage_key: None,
             state_has_json: None,
             global_state_storage_key: None,
@@ -804,6 +811,10 @@ mod tests {
         let config = executor.build_run_config(&step, "/tmp/test").unwrap();
         // Only the 4 STROEM_* metadata env vars should be present
         assert_eq!(config.env.len(), 4);
+        let claim = config.claim.as_ref().unwrap();
+        assert_eq!(claim.job_id, step.job_id.to_string());
+        assert_eq!(claim.step_name, step.step_name);
+        assert_eq!(claim.attempt, None, "an older server sends no attempt");
         assert!(config.env.contains_key("STROEM_JOB_ID"));
         assert!(config.env.contains_key("STROEM_TASK_NAME"));
         assert!(config.env.contains_key("STROEM_STEP_NAME"));
