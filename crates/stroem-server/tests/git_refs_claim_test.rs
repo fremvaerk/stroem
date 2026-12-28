@@ -905,6 +905,38 @@ async fn late_reports_of_a_superseded_attempt_change_nothing() -> anyhow::Result
     Ok(())
 }
 
+/// Recovery failed the step for good, and its replica died before it advanced
+/// the job: the late report writes nothing but still finishes the job.
+#[tokio::test]
+async fn a_late_report_still_advances_the_job() -> anyhow::Result<()> {
+    let fx = claim_fixture().await?;
+    let job_id = claim_execute(&fx.router, "etl", "plain").await;
+    let worker = register_worker(&fx.router, &["script"]).await;
+    let (_, body) = claim_status(&fx.router, &worker).await;
+    assert_eq!(body["step_name"], "only");
+    // The committed failure alone, without the settlement that follows it.
+    JobStepRepo::fail_or_retry(&fx.pool, job_id, "only", "lost", &[], |_| 0, None).await?;
+    let job = JobRepo::get(&fx.pool, job_id).await?.unwrap();
+    assert_ne!(job.status, "failed");
+
+    let (status, body) = worker_req(
+        &fx.router,
+        "POST",
+        &format!("/worker/jobs/{job_id}/steps/only/complete"),
+        Some(json!({"exit_code": 0, "retry_attempt": 0})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["status"], "stale");
+    let row = JobStepRepo::get_step(&fx.pool, job_id, "only")
+        .await?
+        .unwrap();
+    assert_eq!(row.status, "failed");
+    let job = JobRepo::get(&fx.pool, job_id).await?.unwrap();
+    assert_eq!(job.status, "failed");
+    Ok(())
+}
+
 /// Fix round 1, finding 2: a claim-decided failure (recovery phases 1 and 2,
 /// `fail_claimed_step`) never overwrites a step the worker FINISHED after
 /// the claim was observed — a completed row keeps the very same

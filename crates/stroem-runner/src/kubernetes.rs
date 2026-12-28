@@ -1357,8 +1357,12 @@ impl Runner for KubeRunner {
         )
         .await?;
         // The name as created: a manifest's `metadata.name` replaces the generated one.
-        let (pod_name, own_uid) = match created {
-            Created::Pod(pod) => (pod.metadata.name.unwrap_or(pod_name), pod.metadata.uid),
+        let (pod_name, own_uid, delete_own) = match created {
+            Created::Pod(pod) => {
+                let delete_own = delete_only(pod.metadata.uid.as_deref(), pod.spec.as_ref());
+                let name = pod.metadata.name.unwrap_or(pod_name);
+                (name, pod.metadata.uid, delete_own)
+            }
             Created::Cancelled => {
                 return Ok(RunResult {
                     exit_code: -1,
@@ -1368,7 +1372,6 @@ impl Runner for KubeRunner {
                 })
             }
         };
-        let delete_own = delete_only(own_uid.as_deref());
 
         // Phase 1: Wait for step container to start or pod to reach terminal state.
         // We need the container to be Running before we can start a follow log stream.

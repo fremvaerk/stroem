@@ -1666,16 +1666,28 @@ pub async fn start_step(
     Ok(Json(json!({"status": "ok"})))
 }
 
-/// Answer to a result of an attempt that is no longer the step's current one:
-/// nothing was written, and the worker has nothing to do about it.
-fn stale_report(job_id: Uuid, step_name: &str, attempt: Option<i32>) -> Json<serde_json::Value> {
+/// Answer to a result of an attempt that no longer runs: the step row is not
+/// written. The job is still advanced from what the row holds: when the server
+/// that settled the row died before it moved the job forward, this report may
+/// be the only event that does.
+async fn stale_report(
+    state: &AppState,
+    job_id: Uuid,
+    step_name: &str,
+    attempt: Option<i32>,
+) -> Result<Json<serde_json::Value>, AppError> {
     tracing::warn!(
         %job_id,
         step_name,
         ?attempt,
-        "Ignored the result of a superseded step attempt"
+        "Ignored the result of a step attempt that no longer runs"
     );
-    Json(json!({"status": "stale"}))
+    state
+        .settlement()
+        .step_settled(job_id, step_name)
+        .await
+        .context("orchestration after a stale step report")?;
+    Ok(Json(json!({"status": "stale"})))
 }
 
 /// POST /worker/jobs/:id/steps/:step/complete - Mark step as completed
@@ -1701,7 +1713,7 @@ pub async fn complete_step(
             .await
             .context("mark step failed")?;
         if outcome == FailOutcome::NotApplied {
-            return Ok(stale_report(job_id, &step_name, req.retry_attempt));
+            return stale_report(&state, job_id, &step_name, req.retry_attempt).await;
         }
         return Ok(Json(json!({"status": "ok"})));
     }
@@ -1716,7 +1728,7 @@ pub async fn complete_step(
     .await
     .context("mark step completed")?;
     if !current && req.retry_attempt.is_some() {
-        return Ok(stale_report(job_id, &step_name, req.retry_attempt));
+        return stale_report(&state, job_id, &step_name, req.retry_attempt).await;
     }
 
     // Orchestrate: promote steps, skip unreachable, propagate to parent, fire hooks

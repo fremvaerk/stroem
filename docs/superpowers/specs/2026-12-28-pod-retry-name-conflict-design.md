@@ -1,6 +1,6 @@
 # Pod retry after a lost worker — design
 
-Status: rev 2, 2026-12-28 (rev 1 + cluster evidence + Codex round 1). Branch `fix/pod-retry-name-conflict`.
+Status: rev 3, 2026-12-28 (rev 1 + cluster evidence + Codex rounds 1 and 2). Branch `fix/pod-retry-name-conflict`.
 
 ## 1. Problem
 
@@ -51,8 +51,8 @@ A pod **belongs to this step** iff that label and that annotation are both equal
 For attempt n ≥ 1: list pods by `stroem.io/job-id=<job>` in the pod's (possibly overridden) namespace, keep those of this step, apply the table, delete each one, poll until the list has none, then create. Attempts 0 and unknown skip the list (no extra API call or `list` permission on the normal path); they rely on § 2.5.
 
 - Deletes carry a UID precondition; 404 and 409 on delete mean "look again".
-- Never an effective grace period of 0: such a delete removes the object while the container may still write (dead node). The pod's own `terminationGracePeriodSeconds` applies; when the manifest set it to 0, the delete asks for 1 s. The wait is for the object to be **gone**.
-- Bound: 300 s, or the pod's `deletionGracePeriodSeconds` + 60 s when that is longer. On expiry the attempt fails; nothing is created. The pod keeps its deletion timestamp, so a later attempt usually succeeds. The wait counts toward the step `timeout`.
+- Never an effective grace period of 0: such a delete removes the object while the container may still write (dead node). The pod's own `terminationGracePeriodSeconds` applies; when the manifest set it to 0, the delete asks for 1 s (the owner's own cleanup too). The wait is for the object to be **gone**.
+- Bound: 300 s, or the pod's `deletionGracePeriodSeconds` + 60 s when that is longer. On expiry the attempt fails; nothing is created. The bound limits the wait, not the create: a pod seen gone just after it is still a success. The pod keeps its deletion timestamp, so a later attempt usually succeeds. The wait counts toward the step `timeout`.
 - Cancellation ends the wait at once ("Job cancelled").
 - Transient API errors (transport, 429, 5xx, a call over 30 s) are retried until the bound. Other 4xx (403 without `list`) fail at once, fail closed.
 - One log line per replaced pod goes to the step log.
@@ -75,7 +75,7 @@ Fence (small, so in scope; a separate commit): the worker sends `retry_attempt` 
 
 With an attempt in the request, a report applies only while the row is `running` at that attempt. The status matters too: a step that recovery failed for good keeps its attempt number, and a late `start` would run a pod beside a task-level retry's job.
 
-- `complete` otherwise: nothing is written, no orchestration; 200 `{"status":"stale"}`. The comparison is in the same statement / locked transaction as the write.
+- `complete` otherwise: the row is not written, but the job is still advanced from what the row holds (the server that settled it may have died before that); 200 `{"status":"stale"}`. The comparison is in the same statement / locked transaction as the write.
 - `start` otherwise: 409. The worker then drops the step: it runs nothing (agent steps too) and reports nothing.
 - No attempt in the request (old worker): as today.
 
@@ -92,8 +92,10 @@ Before the change a leftover pod blocked these retries (409); in this window it 
 
 ## 4. Known limits (TODO.md)
 
-- Late `start`/`complete` from an old worker are not fenced. State snapshot, artifact and agent endpoints are not fenced for any worker; a stale worker whose pod was deleted uploads none of these (its run is an error), one whose pod finished just before can.
+- Late `start`/`complete` from an old worker are not fenced. State snapshot, artifact and agent endpoints are not fenced for any worker: a stale worker that sees its pod exit (its own success, or exit 143 while the retry's delete is in progress) can still upload the state it collected.
 - A stale worker that passed `start` just before the retry and has not created its pod yet creates it after the retry's list. The window is the state download and one API call.
+- Agent steps, as before this change: a resumed agent step keeps its attempt number, so a late report of the worker that suspended it is not told apart; and an agent runs although its `start` failed with a transport error (only a received 409 stops it).
+- Pod logs are read by name. With a fixed manifest `metadata.name` (or an old server) a stale worker can read the first lines of the pod that replaced its own.
 - Pods on a dead node stay `Terminating` until Kubernetes removes the node; the attempt then fails after the bound. Use `retry.delay` / more attempts.
 - Only pods of this release carry stamps a manifest cannot change. An older worker's pod whose manifest set `stroem.io/job-id` or `stroem.io/attempt` itself is misread: not found, taken for the job it names, or taken for a later attempt.
 - The search covers the namespace and cluster of the worker that runs the retry. Workers that can claim the same pod steps must share both.

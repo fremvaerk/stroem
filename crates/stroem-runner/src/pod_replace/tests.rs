@@ -320,6 +320,20 @@ async fn a_pod_with_no_grace_period_is_not_deleted_by_force() {
     assert_eq!(f.writes(), ["DELETE old uid-old", "POST new"]);
 }
 
+/// The worker's own cleanup must not drop the object early either.
+#[test]
+fn an_own_delete_overrides_only_a_grace_period_of_zero() {
+    for (own, sent) in [(None, None), (Some(0), Some(1)), (Some(600), None)] {
+        let spec = PodSpec {
+            termination_grace_period_seconds: own,
+            ..PodSpec::default()
+        };
+        let params = delete_only(Some("uid"), Some(&spec));
+        assert_eq!(params.grace_period_seconds, sent);
+        assert_eq!(params.preconditions.unwrap().uid.as_deref(), Some("uid"));
+    }
+}
+
 #[tokio::test]
 async fn cancel_ends_the_wait() {
     let f = fixture(vec![pod("old", JOB, "s", Some(0))], Deletion::Never).await;
@@ -407,7 +421,7 @@ async fn a_worker_reads_and_deletes_only_its_own_pod() {
 
     assert!(f
         .pods
-        .delete("p", &delete_only(Some("mine")))
+        .delete("p", &delete_only(Some("mine"), None))
         .await
         .is_err());
     assert!(f

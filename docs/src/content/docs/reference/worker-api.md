@@ -175,7 +175,7 @@ Reports step completion or failure. Triggers the orchestrator to promote depende
 }
 ```
 
-Both bodies can carry `retry_attempt`, the value from the claim response. With it, a report of an attempt that no longer runs changes nothing, and the server answers `200` with `{"status": "stale"}` instead of `{"status": "ok"}`.
+Both bodies can carry `retry_attempt`, the value from the claim response. With it, a report of an attempt that no longer runs does not change the step, and the server answers `200` with `{"status": "stale"}` instead of `{"status": "ok"}`.
 
 When a step completes, the orchestrator checks downstream dependencies. When a step fails, dependent steps are skipped `unreachable` unless the failed step itself has `continue_on_failure: true` — the flag is read from the dependency, not from the dependents.
 

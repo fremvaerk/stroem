@@ -7,7 +7,7 @@
 
 use crate::traits::StepClaim;
 use anyhow::{anyhow, bail, Result};
-use k8s_openapi::api::core::v1::Pod;
+use k8s_openapi::api::core::v1::{Pod, PodSpec};
 use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::api::{Api, DeleteParams, ListParams, PostParams, Preconditions};
 use std::collections::HashSet;
@@ -141,10 +141,16 @@ fn name_of(meta: &ObjectMeta) -> &str {
     meta.name.as_deref().unwrap_or("?")
 }
 
-/// Delete parameters that match only the pod with this UID, so that a pod
+/// Delete parameters that match only this pod by its UID, so that a pod
 /// created later under the same name is never deleted by mistake.
-pub(crate) fn delete_only(uid: Option<&str>) -> DeleteParams {
+///
+/// With a grace period of 0 (a manifest can set it) the API server drops the
+/// object without asking the node, where the container may still write: ask for
+/// 1 s instead, so that "gone" always means that the container stopped.
+pub(crate) fn delete_only(uid: Option<&str>, spec: Option<&PodSpec>) -> DeleteParams {
+    let grace = spec.and_then(|s| s.termination_grace_period_seconds);
     DeleteParams {
+        grace_period_seconds: (grace == Some(0)).then_some(1),
         preconditions: uid.map(|uid| Preconditions {
             uid: Some(uid.to_string()),
             resource_version: None,
@@ -318,13 +324,7 @@ impl Replacer<'_> {
             Reply::Gone => return Ok(Reply::Gone),
             Reply::Transient(e) => return Ok(Reply::Transient(e)),
         };
-        let mut params = delete_only(Some(uid));
-        // With a grace period of 0 the API server drops the object without
-        // asking the node, where the container may still write.
-        let grace = pod.spec.and_then(|s| s.termination_grace_period_seconds);
-        if grace == Some(0) {
-            params.grace_period_seconds = Some(1);
-        }
+        let params = delete_only(Some(uid), pod.spec.as_ref());
         tracing::info!("Deleting pod {name} ({uid}) of an earlier attempt");
         let reply = self
             .call(
