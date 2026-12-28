@@ -452,7 +452,8 @@ impl ServerClient {
         Ok(Some(step))
     }
 
-    /// Report that a step has started
+    /// Report that a step has started. `false` = the server answered 409: the
+    /// step no longer runs this attempt, so the worker must not run it.
     #[tracing::instrument(skip(self))]
     pub async fn report_step_start(
         &self,
@@ -460,7 +461,7 @@ impl ServerClient {
         step_name: &str,
         worker_id: Uuid,
         retry_attempt: Option<i32>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let url = format!(
             "{}/worker/jobs/{}/steps/{}/start",
             self.base_url, job_id, step_name
@@ -478,9 +479,12 @@ impl ServerClient {
             .await
             .context("Failed to send step start request")?;
 
+        if response.status() == reqwest::StatusCode::CONFLICT {
+            return Ok(false);
+        }
         Self::check_response(response, "Step start").await?;
 
-        Ok(())
+        Ok(true)
     }
 
     /// Report that a step has completed

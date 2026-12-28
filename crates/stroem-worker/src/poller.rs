@@ -307,6 +307,17 @@ pub(crate) async fn place_input_files(
     Ok(guard)
 }
 
+/// The server refused the start: the step was retried, failed or cancelled
+/// since the claim. There is nothing to run and nothing to report.
+fn log_superseded(step: &crate::client::ClaimedStep) {
+    tracing::warn!(
+        job_id = %step.job_id,
+        step = %step.step_name,
+        attempt = ?step.retry_attempt,
+        "The step no longer runs this attempt; not executing it"
+    );
+}
+
 /// Execute a claimed step: download workspace, report start, run with log buffering, report result.
 ///
 /// This function owns the claimed step and drives the full execution lifecycle. It is spawned as
@@ -325,11 +336,13 @@ pub(crate) async fn execute_claimed_step(
     #[cfg(feature = "agent")]
     if step.action_type == "agent" {
         // Report step start so the job transitions from pending to running
-        if let Err(e) = client
+        match client
             .report_step_start(step.job_id, &step.step_name, worker_id, step.retry_attempt)
             .await
         {
-            tracing::error!("Failed to report agent step start: {:#}", e);
+            Ok(true) => {}
+            Ok(false) => return log_superseded(&step),
+            Err(e) => tracing::error!("Failed to report agent step start: {:#}", e),
         }
 
         // Create a per-step cancellation token (used by the dispatch loop)
@@ -450,24 +463,28 @@ pub(crate) async fn execute_claimed_step(
     };
 
     // Report step start
-    if let Err(e) = client
+    match client
         .report_step_start(step.job_id, &step.step_name, worker_id, step.retry_attempt)
         .await
     {
-        let err_msg = format!("Failed to report step start: {:#}", e);
-        tracing::error!("{}", err_msg);
-        push_error_log(&client, step.job_id, &step.step_name, &err_msg).await;
-        let _ = client
-            .report_step_complete(
-                step.job_id,
-                &step.step_name,
-                step.retry_attempt,
-                -1,
-                None,
-                Some(err_msg),
-            )
-            .await;
-        return;
+        Ok(true) => {}
+        Ok(false) => return log_superseded(&step),
+        Err(e) => {
+            let err_msg = format!("Failed to report step start: {:#}", e);
+            tracing::error!("{}", err_msg);
+            push_error_log(&client, step.job_id, &step.step_name, &err_msg).await;
+            let _ = client
+                .report_step_complete(
+                    step.job_id,
+                    &step.step_name,
+                    step.retry_attempt,
+                    -1,
+                    None,
+                    Some(err_msg),
+                )
+                .await;
+            return;
+        }
     }
 
     // Execute step with log buffering. The log pusher below drains
@@ -1700,6 +1717,51 @@ mod tests {
                 global_state_has_json: None,
                 input_files: Vec::new(),
                 inputs_dir: None,
+            }
+        }
+
+        /// A 409 on start: another attempt runs. Neither kind of step may run.
+        #[tokio::test]
+        async fn test_refused_start_runs_nothing() {
+            for action_type in ["script", "agent"] {
+                let mock_server = MockServer::start().await;
+                Mock::given(path_regex(r"/worker/jobs/.+/steps/.+/start"))
+                    .respond_with(ResponseTemplate::new(409))
+                    .expect(1)
+                    .mount(&mock_server)
+                    .await;
+                Mock::given(path("/worker/workspace/default.tar.gz"))
+                    .respond_with(
+                        ResponseTemplate::new(200)
+                            .set_body_bytes(create_test_tarball())
+                            .insert_header("X-Revision", "test-rev-1"),
+                    )
+                    .mount(&mock_server)
+                    .await;
+                mount_common_mocks(&mock_server).await;
+
+                let cache = tempfile::tempdir().unwrap();
+                let marker = cache.path().join("ran");
+                let mut step = make_step(Uuid::new_v4(), &format!("touch {}", marker.display()));
+                step.action_type = action_type.to_string();
+                step.retry_attempt = Some(0);
+                execute_claimed_step(
+                    Arc::new(ServerClient::new(&mock_server.uri(), "t", None, None)),
+                    Arc::new(StepExecutor::new()),
+                    Arc::new(WorkspaceCache::new(cache.path().to_str().unwrap(), None)),
+                    step,
+                    Uuid::new_v4(),
+                    #[cfg(feature = "agent")]
+                    None,
+                )
+                .await;
+
+                assert!(!marker.exists(), "{action_type}: the script ran");
+                let requests = mock_server.received_requests().await.unwrap();
+                assert!(
+                    !requests.iter().any(|r| r.url.path().ends_with("/complete")),
+                    "{action_type}: reported a result"
+                );
             }
         }
 
