@@ -1,6 +1,6 @@
 # Pod retry after a lost worker — design
 
-Status: rev 3, 2026-12-28 (rev 1 + cluster evidence + Codex rounds 1 and 2). Branch `fix/pod-retry-name-conflict`.
+Status: rev 4, 2026-12-28 (rev 1 + cluster evidence + Codex rounds 1 to 3). Branch `fix/pod-retry-name-conflict`.
 
 ## 1. Problem
 
@@ -76,7 +76,7 @@ Fence (small, so in scope; a separate commit): the worker sends `retry_attempt` 
 With an attempt in the request, a report applies only while the row is `running` at that attempt. The status matters too: a step that recovery failed for good keeps its attempt number, and a late `start` would run a pod beside a task-level retry's job.
 
 - `complete` otherwise: the row is not written, but the job is still advanced from what the row holds (the server that settled it may have died before that); 200 `{"status":"stale"}`. The comparison is in the same statement / locked transaction as the write.
-- `start` otherwise: 409. The worker then drops the step: it runs nothing (agent steps too) and reports nothing.
+- `start` otherwise: 409, after the same advance (the worker sends no result later). The worker then drops the step: it runs nothing (agent steps too) and reports nothing.
 - No attempt in the request (old worker): as today.
 
 Logs are append-only: late lines interleave, they overwrite nothing.
@@ -88,7 +88,7 @@ No migration. Order: all server replicas, then the workers. The guarantee holds 
 - Old server, new worker: the unsuffixed name + § 2.5 still lets a retry replace a dead worker's pod. The attempt is unknown, so a stale worker is not told apart from the current one: it can delete the newer pod. Servers first avoids this mix.
 - Old and new workers together: an old worker claims a later attempt, ignores the number, and creates the unsuffixed name although a new worker's `-r{n}` pod may still run. An old worker's own deletes have no UID precondition.
 
-Before the change a leftover pod blocked these retries (409); in this window it may run beside one. Finish the worker rollout in one go (`strategy: Recreate`), at a time without running pod steps with `retry:`.
+Before the change a leftover pod blocked these retries (409); in this window it may run beside one. Finish the worker rollout in one go (`worker.strategy.type: Recreate` in the Helm chart), at a time without running pod steps with `retry:`.
 
 ## 4. Known limits (TODO.md)
 

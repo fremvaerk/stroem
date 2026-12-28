@@ -1652,7 +1652,13 @@ pub async fn start_step(
     .context("mark step running")?;
     if !current && req.retry_attempt.is_some() {
         // A worker that was cut off while the step was retried. It must not
-        // run: its pod would write beside the current attempt's.
+        // run: its pod would write beside the current attempt's. It sends no
+        // result either, so the job is advanced here (see `stale_report`).
+        state
+            .settlement()
+            .step_settled(job_id, &step_name)
+            .await
+            .context("orchestration after a refused step start")?;
         return Err(AppError::Conflict(format!(
             "Step '{step_name}' is no longer at this worker's attempt"
         )));

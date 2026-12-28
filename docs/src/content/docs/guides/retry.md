@@ -337,7 +337,7 @@ When a worker dies, the pod of its `runner: pod` or `type: pod` step can keep ru
 - One narrow case remains: a worker that lost its connection to the server just before it created its pod can create it after the retry has looked for old pods. Make a step safe to run twice if this would damage data.
 - Workers that can claim the same pod steps must use the same cluster and namespace; a retry looks for the earlier pod only where its own worker creates pods.
 
-This needs a release after v0.18.7 on every server replica and every worker. Upgrade the servers first, then all workers at once (`strategy: Recreate`), when no pod step with `retry:` runs: while old and new workers run together, an old worker can start a retry beside a pod that still runs.
+This needs a release after v0.18.7 on every server replica and every worker. Upgrade the servers first, then all workers at once (with the Helm chart: `--set worker.strategy.type=Recreate`), when no pod step with `retry:` runs: while old and new workers run together, an old worker can start a retry beside a pod that still runs.
 
 ### Retry + cancellation
 
