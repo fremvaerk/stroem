@@ -1654,11 +1654,11 @@ pub async fn start_step(
         // A worker that was cut off while the step was retried. It must not
         // run: its pod would write beside the current attempt's. It sends no
         // result either, so the job is advanced here (see `stale_report`).
-        state
-            .settlement()
-            .step_settled(job_id, &step_name)
-            .await
-            .context("orchestration after a refused step start")?;
+        // An error here must not hide the 409: an agent runs after any other
+        // failed start.
+        if let Err(e) = state.settlement().step_settled(job_id, &step_name).await {
+            tracing::error!(%job_id, step_name, "Orchestration after a refused step start failed: {:#}", e);
+        }
         return Err(AppError::Conflict(format!(
             "Step '{step_name}' is no longer at this worker's attempt"
         )));
