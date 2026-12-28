@@ -55,7 +55,7 @@ runner_image: "ghcr.io/fremvaerk/stroem-runner:latest"
    cargo build -p stroem-worker --features kubernetes
    ```
 2. Add a `kubernetes:` section to the worker config
-3. The worker needs in-cluster credentials or a kubeconfig with permissions to create/get/delete pods
+3. The worker needs in-cluster credentials or a kubeconfig with permissions to create/get/list/delete pods and to read their logs
 4. The server must be reachable from inside the pod (the init container downloads workspace tarballs)
 
 The init container downloads the workspace at the step's revision: the job's

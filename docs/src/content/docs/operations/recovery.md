@@ -152,6 +152,8 @@ When a worker dies mid-step or a step has no matching worker, the step is **fail
 - Retrying non-idempotent steps could cause data corruption
 - Users can re-trigger the task manually or via `on_error` hooks
 
+A step with its own [`retry:`](/guides/retry/) is retried after a lost worker. The retry of a pod step first removes the pod that the lost worker left; see [Retry + pods](/guides/retry/#retry--pods).
+
 ## Worker reactivation
 
 If a worker comes back online after being marked inactive, it is automatically reactivated on its next heartbeat. It can then claim new steps normally.

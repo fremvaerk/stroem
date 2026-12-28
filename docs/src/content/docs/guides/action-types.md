@@ -330,6 +330,8 @@ Pods that remain in `Pending` state for more than 10 minutes are automatically t
 
 Both pod runners (`type: pod` and `runner: pod`) name the pod `stroem-{first 8 chars of job id}-{task}-{step}`. Task and step are lowercased, every other character becomes `-`, repeated dashes collapse to one, and leading/trailing dashes are dropped. A name longer than 63 characters is cut short and ends in an 8-character hash of the full job id, task and step. This keeps the instances of a long-named `for_each` step (`step[10]`, `step[11]`) apart, although it does not guarantee unique names.
 
+A [step retry](/guides/retry/#retry--pods) gets its own pod name: `-r{retry number}-{hash}` is added at the end (`stroem-1a2b3c4d-main-deploy-r1-9f86d081` is the second execution).
+
 By default a step pod carries these labels, which you can use with `kubectl -l`:
 
 | Label | Value |
@@ -339,7 +341,7 @@ By default a step pod carries these labels, which you can use with `kubectl -l`:
 | `stroem.io/task` | the task name, in the same lowercased form as the pod name (left out if nothing remains) |
 | `stroem.io/step` | the step name with characters Kubernetes does not allow in a label replaced by `-` (`deploy[0]` → `deploy-0`) |
 
-Label values are capped at 63 characters. A `manifest` override's `metadata.labels` is merged over these defaults, so it can replace them. The exact step name is in the `stroem.io/step-name` annotation. Strøm always sets this annotation, replacing any value a manifest gives it.
+Label values are capped at 63 characters. A `manifest` override's `metadata.labels` is merged over these defaults, so it can replace them, except `stroem.io/job-id`. The exact step name is in the `stroem.io/step-name` annotation, and the retry number (0 for the first execution) in `stroem.io/attempt`. Strøm always sets `stroem.io/job-id` and these annotations, replacing any value a manifest gives them: a retry finds the pod of an earlier attempt by them.
 
 ## Task actions
 
