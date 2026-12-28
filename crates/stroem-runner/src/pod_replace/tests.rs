@@ -157,6 +157,9 @@ async fn fixture(pods: Vec<Value>, deletion: Deletion) -> Fixture {
         .respond_with(api.clone())
         .mount(&server)
         .await;
+    // A workspace build enables two rustls providers, so none is the default;
+    // the worker's `main` picks ring the same way.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     let mut config = kube::Config::new(server.uri().parse().unwrap());
     config.default_retry = false;
     let client = kube::Client::try_from(config).unwrap();

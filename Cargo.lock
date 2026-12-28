@@ -5346,6 +5346,7 @@ dependencies = [
  "futures-util",
  "k8s-openapi",
  "kube",
+ "rustls",
  "serde",
  "serde_json",
  "stroem-common",
