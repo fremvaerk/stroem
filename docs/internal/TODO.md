@@ -359,6 +359,8 @@ Full analysis + the decided peek policy: `docs/superpowers/specs/2026-09-17-work
 
 ## Test Coverage
 
+- [ ] `stroem-runner` `kubernetes::tests::inputs_script_404_fails` depends on the host's `curl`: the macOS build 8.14.1 (LibreSSL) exits 0 for `-f --retry` on a 404, so the script reports a size mismatch and the test fails there. Run the script with the curl of the init image, or accept both messages.
+
 ### Done
 - [x] Orchestrator unit tests (9 integration tests: DAG promotion, failures, continue_on_failure, diamond joins)
 - [x] CLI tests (136 unit tests across stroem + stroem-api: arg parsing, URL construction, validation, response checking, local commands, edge cases)
